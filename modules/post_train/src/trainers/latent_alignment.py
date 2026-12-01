@@ -84,7 +84,7 @@ def cached_backward(
     pool_microbatches: int,
     *,
     mlm_weight: float,
-    anchor_chunk_size: int = 256,
+    anchor_chunk_size: int = 1024,
     verify_replay: bool = False,
 ) -> dict[str, float | int]:
     """Accumulate one update's gradients; caller zeroes, clips and steps."""
@@ -226,8 +226,8 @@ def validate(
     vocabulary: Vocabulary,
     mlm: MLMConfig | None = None,
     pool_proteins: int = 256,
-    microbatch_size: int = 16,
-    anchor_chunk_size: int = 256,
+    microbatch_size: int = 32,
+    anchor_chunk_size: int = 1024,
 ) -> dict[str, Any]:
     """Fixed-mask MLM, latent loss and seq->struct top-1 over deterministic pools."""
     if min(pool_proteins, microbatch_size, anchor_chunk_size) < 1:

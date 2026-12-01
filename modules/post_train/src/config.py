@@ -87,14 +87,14 @@ class TrainingConfig(BaseModel):
     device: str = "auto"
     epochs: int = Field(1, gt=0)
     batch_size: int = Field(256, gt=0)
-    microbatch_size: int = Field(16, gt=0)
+    microbatch_size: int = Field(32, gt=0)
     encoder_lr: float = Field(3e-6, gt=0, allow_inf_nan=False)
     head_lr: float = Field(1e-3, gt=0, allow_inf_nan=False)
     betas: tuple[AdamBeta, AdamBeta] = (0.9, 0.95)
     weight_decay: float = Field(0.01, ge=0, allow_inf_nan=False)
     gradient_clip: float = Field(1.0, gt=0, allow_inf_nan=False)
     validation_interval: int = Field(25, gt=0)
-    anchor_chunk_size: int = Field(256, gt=0)
+    anchor_chunk_size: int = Field(1024, gt=0)
 
     @model_validator(mode="after")
     def validate_device(self) -> TrainingConfig:
