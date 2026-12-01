@@ -61,6 +61,19 @@ class AlignmentConfig(BaseModel):
     initial_bias: float = Field(-10.0, allow_inf_nan=False)
 
 
+class LoRAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    rank: int = Field(8, gt=0)
+    alpha: float = Field(16.0, gt=0, allow_inf_nan=False)
+    # Matched against the last part of each nn.Linear module name.
+    target_modules: list[str] = Field(
+        default_factory=lambda: ["qkv_proj", "o_proj", "gate_up_proj", "down_proj"],
+        min_length=1,
+    )
+
+
 class MLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -113,6 +126,7 @@ class PostTrainingConfig(BaseModel):
     dataset: DatasetConfig
     output_dir: Path
     alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
+    lora: LoRAConfig = Field(default_factory=LoRAConfig)
     mlm: MLMConfig = Field(default_factory=MLMConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     wandb: WandbConfig = Field(default_factory=WandbConfig)

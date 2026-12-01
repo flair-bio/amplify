@@ -111,6 +111,13 @@ run to limit overfitting), set `training.max_steps`, which overrides
 `training.epochs`. The student is exported after every epoch and at the end of
 training.
 
+To fine-tune with **LoRA** instead of updating the whole student, set
+`lora.enabled=true`. The student is frozen and low-rank adapters are trained on
+its attention and feed-forward layers (`lora.target_modules`), with
+`training.encoder_lr` as their learning rate; LoRA usually needs a much higher
+rate than full fine-tuning (e.g. `1e-4`). Adapters are merged into the exported
+checkpoints, so they load and evaluate like any other student.
+
 ### Design choices
 
 These differ deliberately from the reference paper and its legacy code:
@@ -144,9 +151,11 @@ The supplied YAML uses:
 | `alignment.projection_dim` | 512 | Shared sequence/structure embedding dimension |
 | `mlm.loss_weight` | 1.0 | MLM contribution to the total loss |
 | `alignment.loss_weight` | 0.5 | Alignment contribution to the total loss |
-| `training.encoder_lr` | `3e-6` | Learning rate for the pretrained encoder and MLM decoder |
+| `training.encoder_lr` | `3e-6` | Learning rate for the pretrained encoder and MLM decoder (or LoRA adapters) |
 | `training.head_lr` | `1e-3` | Learning rate for projections, temperature and SigLIP bias |
 | `training.validation_interval` | 25 | Optimizer updates between diagnostic validations |
+| `lora.enabled` | `false` | Train low-rank adapters instead of the whole student |
+| `lora.rank` / `lora.alpha` | 8 / 16 | Adapter rank and scaling (`alpha / rank`) |
 
 The batch size must be a multiple of the pool size, and the microbatch size must
 divide the pool size. The batch size must not exceed the number of training
