@@ -59,7 +59,11 @@ def cached_backward(
     anchor_chunk_size: int = 1024,
     verify_replay: bool = False,
 ) -> dict[str, float | int]:
-    """Accumulate one update's gradients; caller zeroes, clips and steps."""
+    """Accumulate one update's gradients; caller zeroes, clips and steps.
+
+    RNG order matches a dense pass running every clean (alignment) forward, then
+    every masked (MLM) forward. The masked forward is skipped when mlm_weight is 0.
+    """
     if (
         pool_microbatches < 1
         or anchor_chunk_size < 1
@@ -68,12 +72,13 @@ def cached_backward(
     ):
         raise ValueError("Require complete contrastive pools and positive chunk sizes.")
     device = batches[0]["input_ids"].device
+    use_mlm = mlm_weight > 0
     states, sequence_parts, structure_parts, sizes = [], [], [], []
     masked_count = sum(int((batch["mlm_labels"] != -100).sum()) for batch in batches)
     with torch.no_grad():
         for batch in batches:
             states.append(capture_rng(device))
-            output = forward(model, batch)
+            output = forward(model, batch, mlm=False)
             sequence_parts.append(output["sequence"].detach())
             structure_parts.append(output["structure"].detach())
             sizes.append(len(output["sequence"]))
@@ -105,10 +110,11 @@ def cached_backward(
     sequence_gradient, structure_gradient = sequence.grad, structure.grad
     assert sequence_gradient is not None and structure_gradient is not None
     offset = 0
+    mlm_state = after_cache
     try:
         for state, batch, size in zip(states, batches, sizes, strict=True):
             restore_rng(state, device)
-            output = forward(model, batch)
+            output = forward(model, batch, mlm=False)
             if verify_replay:
                 for key, expected in (("sequence", sequence), ("structure", structure)):
                     torch.testing.assert_close(
@@ -125,22 +131,27 @@ def cached_backward(
                 output["structure"].to(structure_gradient.dtype)
                 * structure_gradient[offset : offset + size]
             ).sum()
-            mlm = mlm_sum(output["mlm_logits"], batch["mlm_labels"]) / max(
-                1, masked_count
-            )
-            (surrogate + mlm_weight * mlm).backward()
-            mlm_value += float(mlm.detach())
+            if use_mlm:
+                restore_rng(mlm_state, device)
+                logits = forward(model, batch, align=False)["mlm_logits"]
+                mlm_state = capture_rng(device)
+                mlm = mlm_sum(logits, batch["mlm_labels"]) / max(1, masked_count)
+                surrogate = surrogate + mlm_weight * mlm
+                mlm_value += float(mlm.detach())
+                del logits, mlm
+            surrogate.backward()
             offset += size
-            del output, surrogate, mlm
+            del output, surrogate
     finally:
-        restore_rng(after_cache, device)
-    return {
-        "mlm": mlm_value,
+        restore_rng(mlm_state, device)
+    metrics: dict[str, float | int] = {
         "latent": latent_value,
         "total": (mlm_weight * mlm_value + model.alignment.loss_weight * latent_value),
         "masked_residues": masked_count,
         "aligned_residues": total_residues,
     }
+    # Training MLM is unmeasured when skipped; validation still reports it.
+    return {"mlm": mlm_value, **metrics} if use_mlm else metrics
 
 
 def make_optimizer(model: AlignmentModel, options: TrainingConfig) -> torch.optim.AdamW:

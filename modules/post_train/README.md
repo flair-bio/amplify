@@ -103,6 +103,11 @@ The entire native sequence model, including its MLM decoder, is updated
 alongside the new projections and temperature. Structure embeddings remain
 fixed; **no teacher encoder is loaded**.
 
+Set `mlm.loss_weight=0` for **latent-only** training. The masked MLM forward is
+then skipped entirely (about half the compute per update), so the MLM decoder
+and final normalization are not updated and training logs no `mlm` loss.
+Validation still reports MLM as a health check.
+
 Training runs for `training.epochs` passes over the training split (default 1),
 reshuffling each epoch. Each epoch has
 `floor(number_of_training_proteins / training.batch_size)` updates; the leftover
@@ -127,8 +132,8 @@ These differ deliberately from the reference paper and its legacy code:
   smaller pools remain configurable.
 - **Separate clean forward.** Alignment features come from an unmasked forward,
   separate from the masked MLM forward (the paper and legacy code use the masked
-  input). This costs an extra student forward per microbatch; its rationale is
-  still to be confirmed.
+  input). This costs an extra student forward per microbatch when MLM is enabled;
+  its rationale is still to be confirmed.
 - **Single device.** Training runs on one GPU (or CPU for small checks), with
   bf16 autocast on CUDA. There is no multi-GPU or distributed support, unlike
   `pretrain` and `evaluate`.

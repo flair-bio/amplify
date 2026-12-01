@@ -71,21 +71,25 @@ def assert_rng_equal(expected, actual):
     assert torch.equal(expected[2], actual[2])
 
 
-@pytest.mark.parametrize("empty_mlm,nondefault,pool_microbatches,loss", [
-    (False, False, 4, "infonce"),
-    (False, True, 2, "infonce"),
-    (True, True, 4, "infonce"),
-    (False, False, 4, "siglip"),
-    (False, True, 2, "siglip"),
+@pytest.mark.parametrize("empty_mlm,nondefault,pool_microbatches,loss,latent_only", [
+    (False, False, 4, "infonce", False),
+    (False, True, 2, "infonce", False),
+    (True, True, 4, "infonce", False),
+    (False, False, 4, "siglip", False),
+    (False, True, 2, "siglip", False),
+    (False, False, 4, "infonce", True),
+    (False, True, 2, "siglip", True),
 ])
-def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, pool_microbatches, loss):
+def test_dense_vs_cached_loss_gradients_update_and_rng(
+    empty_mlm, nondefault, pool_microbatches, loss, latent_only
+):
     seed_everything(29)
     alignment = AlignmentConfig(
         projection_dim=7, loss_weight=0.2, initial_temperature=0.2,
         min_inverse_temperature=8.0,
     ) if nondefault else AlignmentConfig()
     alignment = alignment.model_copy(update={"loss": loss, "initial_bias": -2.0})
-    mlm_weight = 0.4 if nondefault else 1.0
+    mlm_weight = 0.0 if latent_only else 0.4 if nondefault else 1.0
     options = TrainingConfig(
         encoder_lr=2e-5, head_lr=2e-3, betas=(0.8, 0.9),
         weight_decay=0.03, gradient_clip=0.3,
@@ -97,13 +101,16 @@ def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, po
     batches = [toy_batch(length, no_mlm=empty_mlm or i == 1)
                for i, length in enumerate((4, 7, 5, 9))]
     seed_everything(471)
-    outputs = [forward(direct, batch) for batch in batches]
+    # Dense RNG order: every clean forward, then every masked forward (if MLM is on).
+    outputs = [forward(direct, batch, mlm=False) for batch in batches]
     count = sum(int((batch["mlm_labels"] != -100).sum()) for batch in batches)
-    mlm = outputs[0]["mlm_logits"].sum() * 0
-    for output, batch in zip(outputs, batches):
+    mlm = torch.zeros((), dtype=torch.float64)
+    for batch in batches if not latent_only else []:
+        logits = forward(direct, batch, align=False)["mlm_logits"]
         kept = batch["mlm_labels"] != -100
+        mlm = mlm + logits.sum() * 0
         if kept.any():
-            mlm = mlm + F.cross_entropy(output["mlm_logits"][kept], batch["mlm_labels"][kept], reduction="sum")
+            mlm = mlm + F.cross_entropy(logits[kept], batch["mlm_labels"][kept], reduction="sum")
     mlm = mlm / max(1, count)
     total_residues = sum(len(output["sequence"]) for output in outputs)
     latent = mlm.new_zeros(())
@@ -132,17 +139,26 @@ def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, po
     )
     assert_rng_equal(direct_rng, capture_rng(torch.device("cpu")))
     for (name, expected), (other, actual) in zip(direct.named_parameters(), cached.named_parameters()):
-        assert name == other and expected.grad is not None and actual.grad is not None
+        assert name == other
+        # Without MLM, the decoder and final norm (after pre-norm features) are unused.
+        if latent_only and name.startswith(("student.lm_head.", "student.amplify.norm.")):
+            assert expected.grad is None and actual.grad is None
+            continue
+        assert expected.grad is not None and actual.grad is not None
         torch.testing.assert_close(actual.grad, expected.grad, rtol=1e-10, atol=1e-11)
     assert all(batch["embeddings"].grad is None for batch in batches)
-    assert metrics["mlm"] == pytest.approx(float(mlm.detach()), abs=1e-12)
+    if latent_only:
+        assert "mlm" not in metrics
+    else:
+        assert metrics["mlm"] == pytest.approx(float(mlm.detach()), abs=1e-12)
     assert metrics["latent"] == pytest.approx(float(latent.detach()), abs=1e-12)
     assert metrics["total"] == pytest.approx(
         float((mlm_weight * mlm + alignment.loss_weight * latent).detach()), abs=1e-12
     )
     if not empty_mlm:
         assert all(value > 0 for role, value in gradient_norms(cached).items()
-                   if not nondefault or role != "temperature")
+                   if (not nondefault or role != "temperature")
+                   and (not latent_only or role != "mlm_decoder"))
     for model in (direct, cached):
         if model is direct:
             optimizer = torch.optim.AdamW([
@@ -155,7 +171,8 @@ def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, po
         torch.nn.utils.clip_grad_norm_(model.parameters(), options.gradient_clip, error_if_nonfinite=True)
         optimizer.step()
         for parameter in model.parameters():
-            parameter.grad.mul_(0.5)
+            if parameter.grad is not None:
+                parameter.grad.mul_(0.5)
         optimizer.step()
     for expected, actual in zip(direct.parameters(), cached.parameters()):
         torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-12)
@@ -164,7 +181,7 @@ def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, po
 def test_adapter_uses_pre_norm_and_removes_hook_on_error():
     model = AlignmentModel(TinyStudent(), teacher_dim=1024).double().eval()
     batch = toy_batch(4)
-    result = model(batch)
+    result = model(batch, mlm=False)
     residual = model.student.amplify.last_residual[batch["residue_mask"]]
     expected = F.normalize(model.sequence_projection(residual), dim=-1)
     torch.testing.assert_close(result["sequence"], expected)
@@ -175,7 +192,7 @@ def test_adapter_uses_pre_norm_and_removes_hook_on_error():
     def fail_clean(**kwargs):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 1:
             raise RuntimeError("clean failed")
         return original(**kwargs)
 

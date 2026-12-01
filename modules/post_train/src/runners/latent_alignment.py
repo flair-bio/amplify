@@ -237,7 +237,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
                 progress.set_description_str(f"Validating (step {step + 1})")
                 row["validation"] = validate_model()
             final_training_metrics = {
-                key: row[key] for key in ("mlm", "latent", "total")
+                key: row[key] for key in ("mlm", "latent", "total") if key in row
             }
             if "validation" in row:
                 final_validation_metrics = row["validation"]

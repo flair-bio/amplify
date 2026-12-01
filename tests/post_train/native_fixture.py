@@ -128,7 +128,10 @@ def train():
 
     def observed_export(model, checkpoint, output):
         assert not torch.equal(before["encoder"], next(model.student.amplify.parameters()))
-        assert not torch.equal(before["decoder"], next(model.student.lm_head.parameters()))
+        # Latent-only runs never touch the MLM decoder.
+        assert torch.equal(before["decoder"], next(model.student.lm_head.parameters())) == (
+            config.mlm.loss_weight == 0
+        )
         model.student.eval()
         with torch.no_grad():
             logits = model.student(input_ids=probe, attention_mask=attention).logits
@@ -144,6 +147,8 @@ def train():
         "dataset": {"path": str(root / "data")},
         "output_dir": str(output),
         "alignment": {"pool_proteins": 64},
+        # Latent-only: exercises the skipped masked forward through the runner.
+        "mlm": {"loss_weight": 0.0},
         "training": {"device": "cpu", "batch_size": 64, "microbatch_size": 16},
     })
     if sys.argv[3] == "single":
@@ -178,9 +183,11 @@ def train():
     assert resolved["dataset"]["path"] == str((root / "data").absolute())
     assert run_record["provenance"]["hub_revision"] is None
     assert resolved["mlm"]["loss_weight"] == config.mlm.loss_weight
-    assert run_record["results"]["training"]["metrics"]["total"] == (
-        config.mlm.loss_weight * run_record["results"]["training"]["metrics"]["mlm"]
-        + config.alignment.loss_weight * run_record["results"]["training"]["metrics"]["latent"]
+    training_metrics = run_record["results"]["training"]["metrics"]
+    assert ("mlm" in training_metrics) == (config.mlm.loss_weight > 0)
+    assert training_metrics["total"] == (
+        config.mlm.loss_weight * training_metrics.get("mlm", 0.0)
+        + config.alignment.loss_weight * training_metrics["latent"]
     )
     assert run_record["results"]["validation"]["mlm"] > 0
     assert run_record["checkpoint"]["path"] == str(output / "amplify")
