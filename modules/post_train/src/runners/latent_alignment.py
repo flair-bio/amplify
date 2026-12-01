@@ -15,6 +15,7 @@ from modules.post_train.src.config import PostTrainingConfig
 from modules.post_train.src.dataset.collator import collate_records
 from modules.post_train.src.dataset.manifest import (
     load_dataset,
+    load_embeddings,
 )
 from modules.post_train.src.model.alignment import (
     AlignmentModel,
@@ -61,9 +62,17 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         if not torch.cuda.is_bf16_supported(including_emulation=False):
             raise ValueError("CUDA training requires native BF16 support.")
     logger.info("Using device: %s", device)
-    logger.info("Loading dataset and checking embedding files: %s", config.dataset.path)
+    logger.info("Loading dataset: %s", config.dataset.path)
     prepared = load_dataset(config.dataset)
     train, validation = prepared.train, prepared.validation
+    # Full checks run once here; batches then read only the feature columns.
+    for row in tqdm(
+        train + validation,
+        desc="Checking embedding files",
+        unit="protein",
+        dynamic_ncols=True,
+    ):
+        load_embeddings(row)
     logger.info(
         "Dataset ready: %d training proteins, %d validation proteins, %d embedding features",
         len(train),

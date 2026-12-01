@@ -253,8 +253,10 @@ and relative embedding path.
 Only `parquet_per_protein_v1` is supported. Each file contains one row per
 residue, row-identity columns and float32 embedding features.
 `metadata.embedding_schema.feature_columns` defines their order and dimension.
-Files are checked for schema, metadata, finite nonzero values and residue
-identity when loaded. Input file checksums are not computed or verified.
+Every file is checked once at startup, before the model loads, for schema,
+metadata, finite nonzero values and residue identity; a bad file stops the run
+immediately. Batches then read only the feature columns. Input file checksums
+are not computed or verified.
 
 Teacher details in `metadata.structural_teacher` are optional provenance, not
 training settings. No teacher identity is required.

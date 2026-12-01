@@ -38,3 +38,30 @@ def test_missing_gpu_fails_before_loading_data_or_creating_outputs(tmp_path, mon
         latent_alignment.run(config)
     load.assert_not_called()
     assert not output.exists()
+
+
+def test_bad_embedding_file_fails_before_loading_student_or_creating_outputs(
+    prepared_factory, tmp_path, monkeypatch
+):
+    import pyarrow.parquet as pq
+
+    from modules.post_train.src.dataset.manifest import load_manifest
+
+    manifest, _, _ = prepared_factory()
+    row = load_manifest(manifest).validation[0]
+    table = pq.read_table(row.embedding_file)
+    pq.write_table(table.replace_schema_metadata({}), row.embedding_file)
+    load = Mock()
+    monkeypatch.setattr(latent_alignment, "load_student", load)
+    output = tmp_path / "output"
+    config = PostTrainingConfig(
+        student={"checkpoint": "/unused/student"},
+        dataset={"path": str(manifest.parent)},
+        output_dir=output,
+        alignment={"pool_proteins": 1},
+        training={"device": "cpu", "batch_size": 1, "microbatch_size": 1},
+    )
+    with pytest.raises(ValueError, match="embedding metadata"):
+        latent_alignment.run(config)
+    load.assert_not_called()
+    assert not output.exists()
