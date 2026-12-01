@@ -22,6 +22,7 @@ mlm:
   random_replace_probability: 0.1
 training:
   epochs: 1
+  max_steps: null  # overrides epochs when set (last epoch may be partial)
   batch_size: 256
   microbatch_size: 32
   encoder_lr: 3.0e-6

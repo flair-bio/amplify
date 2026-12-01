@@ -146,10 +146,11 @@ def train():
         "student": {"checkpoint": str(checkpoint), "trust_remote_code": True},
         "dataset": {"path": str(root / "data")},
         "output_dir": str(output),
-        "alignment": {"pool_proteins": 64},
+        "alignment": {"pool_proteins": 32},
         # Latent-only: exercises the skipped masked forward through the runner.
         "mlm": {"loss_weight": 0.0},
-        "training": {"device": "cpu", "batch_size": 64, "microbatch_size": 16},
+        # max_steps stops mid-way through epoch 2 (2 updates per epoch).
+        "training": {"device": "cpu", "batch_size": 32, "microbatch_size": 16, "max_steps": 3},
     })
     if sys.argv[3] == "single":
         config = PostTrainingConfig.model_validate({
@@ -164,7 +165,8 @@ def train():
                 "random_replace_probability": 0.0,
             },
             "training": {
-                **config.training.model_dump(), "epochs": 2, "batch_size": 48, "microbatch_size": 8,
+                **config.training.model_dump(), "epochs": 2, "max_steps": None, "batch_size": 48,
+                "microbatch_size": 8,
                 "betas": (0.8, 0.9), "weight_decay": 0.02, "gradient_clip": 0.5,
                 "validation_interval": 1,
             },
@@ -173,8 +175,14 @@ def train():
     run_record = latent_alignment.run(config)
     assert run_record["status"] == "completed"
     expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
-    epochs = config.training.epochs
-    assert run_record["results"]["training"]["steps"] == epochs * (64 // config.training.batch_size)
+    steps_per_epoch = 64 // config.training.batch_size
+    steps = config.training.max_steps or config.training.epochs * steps_per_epoch
+    epochs = -(-steps // steps_per_epoch)
+    assert run_record["results"]["training"]["steps"] == steps
+    assert run_record["results"]["training"]["epochs"] == epochs
+    assert run_record["checkpoint"]["selection"] == (
+        f"final_after_{steps}_steps" if config.training.max_steps else f"final_after_{epochs}_epochs"
+    )
     assert run_record["results"]["training"]["dropped_proteins_per_epoch"] == 64 % config.training.batch_size
     assert run_record["results"]["training"]["proteins"] == 64
     assert run_record["provenance"]["dataset_metadata"]["preparation_note"] == "producer provenance is preserved"
@@ -197,6 +205,9 @@ def train():
     }
     assert [entry["epoch"] for entry in run_record["checkpoints"]] == list(range(1, epochs + 1))
     assert run_record["checkpoints"][-1]["path"] == str(output / "amplify")
+    assert run_record["checkpoints"][-1]["step"] == steps
+    # The last update is validated even when it falls mid-epoch.
+    assert run_record["checkpoints"][-1]["validation"] != run_record["checkpoints"][-2]["validation"]
     for entry in run_record["checkpoints"][:-1]:
         assert (Path(entry["path"]) / expected_source).is_file()
         assert "latent" in entry["validation"]

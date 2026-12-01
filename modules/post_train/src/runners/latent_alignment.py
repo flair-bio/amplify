@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -143,12 +144,14 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     run_path = output / "run.json"
     run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")
     shuffler = torch.Generator().manual_seed(config.seed)
-    steps = options.epochs * steps_per_epoch
+    # max_steps overrides epochs; its last epoch may be partial.
+    steps = options.max_steps or options.epochs * steps_per_epoch
+    epochs = math.ceil(steps / steps_per_epoch)
     logger.info(
         "Starting %d updates over %d epochs (batch %d, pool %d, microbatch %d); "
         "output: %s",
         steps,
-        options.epochs,
+        epochs,
         options.batch_size,
         alignment.pool_proteins,
         options.microbatch_size,
@@ -233,6 +236,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             epoch_end = epoch_step + 1 == steps_per_epoch
+            last_step = step + 1 == steps
             row = {
                 "step": step + 1,
                 "epoch": epoch + 1,
@@ -242,7 +246,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
                 "encoder_lr": options.encoder_lr,
                 "head_lr": options.head_lr,
             }
-            if (step + 1) % options.validation_interval == 0 or epoch_end:
+            if (step + 1) % options.validation_interval == 0 or epoch_end or last_step:
                 progress.set_description_str(f"Validating (step {step + 1})")
                 row["validation"] = validate_model()
             final_training_metrics = {
@@ -265,7 +269,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             progress.set_postfix(postfix, refresh=False)
             progress.update(row["step"] - progress.n)
             del batches
-            if epoch_end and epoch + 1 < options.epochs:
+            if epoch_end and not last_step:
                 progress.set_description_str(f"Exporting (epoch {epoch + 1})")
                 saved = export_student(model, checkpoint, output / f"epoch_{epoch + 1}")
                 model.train()
@@ -284,11 +288,15 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         export = export_student(model, checkpoint, output)
         run_record["checkpoint"] = {
             "path": str(export),
-            "selection": f"final_after_{options.epochs}_epochs",
+            "selection": (
+                f"final_after_{epochs}_epochs"
+                if options.max_steps is None
+                else f"final_after_{steps}_steps"
+            ),
         }
         run_record["checkpoints"].append(
             {
-                "epoch": options.epochs,
+                "epoch": epochs,
                 "step": steps,
                 "path": str(export),
                 "validation": final_validation_metrics,
@@ -297,7 +305,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         run_record["results"] = {
             "training": {
                 "steps": steps,
-                "epochs": options.epochs,
+                "epochs": epochs,
                 "proteins": len(train),
                 "dropped_proteins_per_epoch": dropped,
                 "residues": sum(len(row.sequence) for row in train),

@@ -117,6 +117,12 @@ after epoch *k* is equivalent to a *k*-epoch run. Choose among exports with
 downstream evaluation. There is no early stopping, automatic checkpoint selection,
 learning-rate schedule or optimizer resume.
 
+Set `training.max_steps` to train for a fixed number of updates instead (for
+example a few hundred, to limit overfitting). It overrides `training.epochs`;
+data is still reshuffled at each epoch boundary, each completed epoch is still
+exported, and the run validates and exports at its last update even when that
+falls mid-epoch.
+
 ### Design choices
 
 These differ deliberately from the reference paper and its legacy code:
@@ -149,6 +155,7 @@ The supplied YAML uses:
 | Setting | Value | Meaning |
 | --- | --- | --- |
 | `training.epochs` | 1 | Passes over the training split; the student is exported after each |
+| `training.max_steps` | `null` | Number of updates; overrides `training.epochs` when set |
 | `training.batch_size` | 256 | Proteins contributing to one optimizer update |
 | `alignment.pool_proteins` | 256 | Proteins sharing contrastive negatives; one pool per update |
 | `training.microbatch_size` | 32 | Proteins processed in each model forward |
@@ -272,10 +279,10 @@ independence: audit homology and downstream benchmark overlap separately.
 
 ```text
 <output_dir>/
-  epoch_1/amplify/     # Export after epoch 1 (only when training.epochs > 1)
+  epoch_1/amplify/     # Export after epoch 1 (only if training continues past it)
   ...
   epoch_<N-1>/amplify/
-  amplify/             # Final export, after the last epoch
+  amplify/             # Final export, after the last update
   run.json             # Resolved settings, provenance, metrics and exports
 ```
 

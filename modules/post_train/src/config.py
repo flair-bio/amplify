@@ -86,6 +86,7 @@ class TrainingConfig(BaseModel):
 
     device: str = "auto"
     epochs: int = Field(1, gt=0)
+    max_steps: int | None = Field(None, gt=0)
     batch_size: int = Field(256, gt=0)
     microbatch_size: int = Field(32, gt=0)
     encoder_lr: float = Field(3e-6, gt=0, allow_inf_nan=False)
