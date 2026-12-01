@@ -202,8 +202,8 @@ wandb.run_name=amplify-latent-alignment
 
 `wandb.entity` is a W&B username or team, not necessarily an organization slug.
 When enabled, W&B uses its standard SDK settings.
-Training metrics appear under `train/*` and diagnostic metrics under
-`validation/*`. The logger records settings and metrics, not model weights,
+Training metrics appear under `train/*` (including the current temperature and,
+for SigLIP, the bias) and diagnostic metrics under `validation/*`. The logger records settings and metrics, not model weights,
 source code, protein sequences or embedding targets.
 
 ## Required inputs

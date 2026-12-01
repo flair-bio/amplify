@@ -235,6 +235,9 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             optimizer.step()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+            inverse_temperature = max(
+                math.exp(float(model.logit_scale)), alignment.min_inverse_temperature
+            )
             epoch_end = epoch_step + 1 == steps_per_epoch
             last_step = step + 1 == steps
             row = {
@@ -245,7 +248,10 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
                 "step_seconds": time.perf_counter() - begin,
                 "encoder_lr": options.encoder_lr,
                 "head_lr": options.head_lr,
+                "temperature": 1 / inverse_temperature,
             }
+            if model.logit_bias is not None:
+                row["logit_bias"] = float(model.logit_bias)
             if (step + 1) % options.validation_interval == 0 or epoch_end or last_step:
                 progress.set_description_str(f"Validating (step {step + 1})")
                 row["validation"] = validate_model()

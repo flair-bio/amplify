@@ -218,6 +218,9 @@ def train():
         assert tracker.log.call_args_list[-1].args[0]["train/total"] == (
             run_record["results"]["training"]["metrics"]["total"]
         )
+        # Effective temperature (InfoNCE here, so no SigLIP bias is logged).
+        assert 0 < tracker.log.call_args_list[-1].args[0]["train/temperature"] <= 2.0
+        assert "train/logit_bias" not in tracker.log.call_args_list[-1].args[0]
         assert tracker.log.call_args_list[-1].args[0]["validation/mlm"] == (
             run_record["results"]["validation"]["mlm"]
         )
