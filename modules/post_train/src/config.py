@@ -121,6 +121,3 @@ class PostTrainingConfig(BaseModel):
                 "training.microbatch_size must divide alignment.pool_proteins."
             )
         return self
-
-
-StructuralAlignmentConfig = PostTrainingConfig
