@@ -174,7 +174,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     ):
         progress.set_description_str("Validating (initial)")
         initial_validation = validate_model()
-        initial_row = {"step": 0, "validation": initial_validation}
+        initial_row: dict[str, Any] = {"step": 0, "validation": initial_validation}
         log_wandb(wandb_metrics(initial_row), step=initial_row["step"], device=device)
         latest_validation = {
             f"val_{key}": f"{initial_validation[key]:.4f}" for key in ("mlm", "latent")
