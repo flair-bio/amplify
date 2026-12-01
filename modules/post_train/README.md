@@ -112,6 +112,27 @@ after epoch *k* is equivalent to a *k*-epoch run. Choose among exports with
 downstream evaluation. There is no early stopping, automatic checkpoint selection,
 learning-rate schedule or optimizer resume.
 
+### Design choices
+
+These differ deliberately from the reference paper and its legacy code:
+
+- **Pre-norm alignment features.** Sequence features are taken just *before* the
+  encoder's final normalization (legacy code used the post-norm last layer). The
+  final normalization therefore receives no alignment gradient, while downstream
+  evaluation reads the post-norm `last_hidden_state`.
+- **Large contrastive pool.** Negatives come from a pool of
+  `alignment.pool_proteins` proteins (default 256), spread across microbatches
+  with a two-pass gradient cache, rather than a single per-device microbatch of
+  8 proteins. Contrasting against negatives from every microbatch is intended;
+  smaller pools remain configurable.
+- **Separate clean forward.** Alignment features come from an unmasked forward,
+  separate from the masked MLM forward (the paper and legacy code use the masked
+  input). This costs an extra student forward per microbatch; its rationale is
+  still to be confirmed.
+- **Single device.** Training runs on one GPU (or CPU for small checks), with
+  bf16 autocast on CUDA. There is no multi-GPU or distributed support, unlike
+  `pretrain` and `evaluate`.
+
 ## Configure a run
 
 Edit [`configs/config.yaml`](configs/config.yaml), or append
