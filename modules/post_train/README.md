@@ -22,7 +22,7 @@ BF16-capable CUDA GPU.
 
 ```bash
 uv run --extra post_train python -m modules.post_train.src.run_post_train \
-  modules/post_train/configs/latent_alignment.yaml \
+  modules/post_train/configs/config.yaml \
   student.checkpoint=/absolute/path/to/native-amplify \
   student.trust_remote_code=true \
   dataset.path=/absolute/path/to/miae-l-embeddings \
@@ -87,6 +87,8 @@ Each optimizer update combines two objectives:
    projections map both representations into a shared, L2-normalized space.
    Symmetric InfoNCE pulls matching pairs together and contrasts them against
    every other residue in the same protein pool, including same-protein residues.
+   Alternatively, `alignment.loss=siglip` uses the SigLIP sigmoid loss, which
+   scores every sequence/structure residue pair in the pool independently.
 
 ```text
 loss = mlm.loss_weight * MLM loss
@@ -99,14 +101,32 @@ The entire native sequence model, including its MLM decoder, is updated
 alongside the new projections and temperature. Structure embeddings remain
 fixed; **no teacher encoder is loaded**.
 
-Training makes **one pass** over the training split, then exports the final
-checkpoint. The update count is `number_of_training_proteins / training.batch_size`.
-There is no early stopping, checkpoint selection, learning-rate schedule or
-optimizer resume.
+Set `mlm.loss_weight=0` for **latent-only** training, which skips the MLM
+forward and roughly halves the compute per update.
+
+Training runs for `training.epochs` passes over the training split (default 1),
+reshuffled each epoch; proteins that do not fill a last batch are skipped for
+that epoch. To train for a fixed number of updates instead (for example a short
+run to limit overfitting), set `training.max_steps`, which overrides
+`training.epochs`. The student is exported after every epoch and at the end of
+training.
+
+### Design choices
+
+These differ deliberately from the reference paper and its legacy code:
+
+- **Pre-norm alignment features.** Sequence features are taken just *before* the
+  encoder's final normalization, rather than from the post-norm last layer.
+- **Large contrastive pool.** Negatives come from a pool of
+  `alignment.pool_proteins` proteins (default 256) spread across microbatches,
+  using a gradient cache to keep memory low.
+- **Separate clean forward.** Alignment features come from an unmasked forward,
+  separate from the masked MLM forward.
+- **Single device.** Training runs on one GPU (or CPU for small checks).
 
 ## Configure a run
 
-Edit [`configs/latent_alignment.yaml`](configs/latent_alignment.yaml), or append
+Edit [`configs/config.yaml`](configs/config.yaml), or append
 `key=value` overrides to the command. YAML files merge left to right, followed by
 terminal overrides. Relative paths resolve from your shell's working directory.
 
@@ -114,20 +134,23 @@ The supplied YAML uses:
 
 | Setting | Value | Meaning |
 | --- | --- | --- |
+| `training.epochs` | 1 | Passes over the training split; the student is exported after each |
+| `training.max_steps` | `null` | Number of updates; overrides `training.epochs` when set |
 | `training.batch_size` | 256 | Proteins contributing to one optimizer update |
 | `alignment.pool_proteins` | 256 | Proteins sharing contrastive negatives; one pool per update |
 | `training.microbatch_size` | 32 | Proteins processed in each model forward |
 | `training.anchor_chunk_size` | 1024 | Residue anchors processed per contrastive similarity block |
+| `alignment.loss` | `infonce` | Alignment loss: `infonce` or `siglip` |
 | `alignment.projection_dim` | 512 | Shared sequence/structure embedding dimension |
 | `mlm.loss_weight` | 1.0 | MLM contribution to the total loss |
 | `alignment.loss_weight` | 0.5 | Alignment contribution to the total loss |
 | `training.encoder_lr` | `3e-6` | Learning rate for the pretrained encoder and MLM decoder |
-| `training.head_lr` | `1e-3` | Learning rate for projections and temperature |
+| `training.head_lr` | `1e-3` | Learning rate for projections, temperature and SigLIP bias |
 | `training.validation_interval` | 25 | Optimizer updates between diagnostic validations |
 
-The training count must be divisible by the optimizer batch size. The batch size
-must be a multiple of the pool size, and the microbatch size must divide the pool
-size. Proteins are never silently dropped or repeated.
+The batch size must be a multiple of the pool size, and the microbatch size must
+divide the pool size. The batch size must not exceed the number of training
+proteins.
 
 **Microbatch size and anchor chunk size control different memory costs.**
 Microbatches limit model-forward memory; anchor chunks limit similarity-matrix
@@ -148,16 +171,23 @@ training randomness and diagnostic validation masking.
 ## Monitor training and validation
 
 The terminal shows startup milestones, a progress bar with update count, elapsed
-time, ETA, training losses and the latest validation MLM loss, and a protein
-counter during validation. Final training and validation metrics are saved in
+time, ETA, training losses and the latest validation MLM and latent losses, and a
+protein counter during validation. Final training and validation metrics are saved in
 `run.json`; per-update curves are sent to W&B when enabled.
 
 Validation runs **before training, every `training.validation_interval` updates,
-and after the final update**. It evaluates every validation protein, with fixed
-corruption masks and deterministic source/ID ordering.
-This measures the **unweighted MLM loss** only, not latent alignment or
+and at the end of every epoch and of training**. It evaluates every validation
+protein with fixed masks and reports:
+
+- `mlm`, `balanced_mlm` and per-source `sources/*`: the **unweighted MLM loss**;
+- `latent`: the configured alignment loss (InfoNCE or SigLIP) over pools of
+  `alignment.pool_proteins` validation proteins;
+- `retrieval_accuracy`: the fraction of residues whose sequence projection
+  ranks its own structure embedding first within the pool.
+
+Compare `latent` only across runs with the same pool size and loss; retrieval
+accuracy is comparable across losses. These are health checks, not measures of
 downstream performance.
-Validation does not choose a checkpoint or determine when training ends.
 
 ### Enable Weights & Biases
 
@@ -172,8 +202,8 @@ wandb.run_name=amplify-latent-alignment
 
 `wandb.entity` is a W&B username or team, not necessarily an organization slug.
 When enabled, W&B uses its standard SDK settings.
-Training metrics appear under `train/*` and diagnostic metrics under
-`validation/*`. The logger records settings and metrics, not model weights,
+Training metrics appear under `train/*` (including the current temperature and,
+for SigLIP, the bias) and diagnostic metrics under `validation/*`. The logger records settings and metrics, not model weights,
 source code, protein sequences or embedding targets.
 
 ## Required inputs
@@ -208,8 +238,7 @@ and relative embedding path.
 Only `parquet_per_protein_v1` is supported. Each file contains one row per
 residue, row-identity columns and float32 embedding features.
 `metadata.embedding_schema.feature_columns` defines their order and dimension.
-Files are checked for schema, metadata, finite nonzero values and residue
-identity when loaded. Input file checksums are not computed or verified.
+Every file is checked at startup, so a bad file stops the run before training.
 
 Teacher details in `metadata.structural_teacher` are optional provenance, not
 training settings. No teacher identity is required.
@@ -225,16 +254,22 @@ independence: audit homology and downstream benchmark overlap separately.
 
 ```text
 <output_dir>/
-  amplify/             # Standalone native model, tokenizer and code
-  run.json             # Resolved settings, provenance and final metrics
+  epoch_1/amplify/     # Export after epoch 1 (only if training continues past it)
+  ...
+  epoch_<N-1>/amplify/
+  amplify/             # Final export, after the last update
+  run.json             # Resolved settings, provenance, metrics and exports
 ```
 
-Pass **`<output_dir>/amplify`** to downstream evaluation as the model checkpoint.
+Pass **`<output_dir>/amplify`** (or any `epoch_<k>/amplify`) to downstream evaluation
+as the model checkpoint. `run.json` lists every export under `checkpoints`, with its
+epoch, update step and validation metrics.
 It does not need the original student directory or structure embeddings. Load
 checkpoint-owned code in a fresh process to avoid global model/kernel
 registration collisions.
 
 `run.json` is written before training with the resolved settings and provenance,
-then updated with final metrics and a completed status after export. If
+updated after each intermediate export, then updated with final metrics and a
+completed status after the final export. If
 interrupted, retain the incomplete output for diagnosis and restart with a fresh
 directory. It records input paths and metadata but does not contain file hashes.

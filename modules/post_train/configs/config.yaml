@@ -8,17 +8,21 @@ dataset:
   path: /absolute/path/to/prepared
 output_dir: /absolute/path/to/new-output
 alignment:
+  loss: infonce  # infonce | siglip
   projection_dim: 512
   pool_proteins: 256
   loss_weight: 0.5
   initial_temperature: 0.07
   min_inverse_temperature: 0.01
+  initial_bias: -10.0  # siglip only
 mlm:
   loss_weight: 1.0
   mask_probability: 0.15
   mask_replace_probability: 0.8
   random_replace_probability: 0.1
 training:
+  epochs: 1
+  max_steps: null  # overrides epochs when set (last epoch may be partial)
   batch_size: 256
   microbatch_size: 32
   encoder_lr: 3.0e-6

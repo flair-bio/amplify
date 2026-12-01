@@ -43,14 +43,14 @@ def test_rejects_manifest_outside_dataset():
 
 def test_recipe_uses_one_full_batch_pool():
     recipe = load_and_parse(
-        "modules/post_train/configs/latent_alignment.yaml", PostTrainingConfig,
+        "modules/post_train/configs/config.yaml", PostTrainingConfig,
     )
     assert recipe.alignment.pool_proteins == recipe.training.batch_size
 
 
 def test_yaml_accepts_nondefault_pool_and_recipe():
     config = load_and_parse(
-        "modules/post_train/configs/latent_alignment.yaml", PostTrainingConfig,
+        "modules/post_train/configs/config.yaml", PostTrainingConfig,
         overrides=[
             "alignment.pool_proteins=12", "alignment.projection_dim=24",
             "alignment.loss_weight=0.2", "alignment.initial_temperature=0.2",
@@ -174,6 +174,21 @@ def test_parquet_checks_residue_mapping(prepared_factory, column):
     pq.write_table(table, row.embedding_file)
     with pytest.raises(ValueError, match=column):
         load_embeddings(row)
+
+
+def test_batches_read_only_feature_columns(prepared_factory, vocabulary):
+    manifest, _, _ = prepared_factory()
+    row = load_manifest(manifest).train[0]
+    table = pq.read_table(row.embedding_file)
+    index = table.column_names.index("record_id")
+    wrong = pa.array(["wrong"] * table.num_rows, type=table["record_id"].type)
+    pq.write_table(table.set_column(index, "record_id", wrong), row.embedding_file)
+    with pytest.raises(ValueError, match="record_id"):
+        load_embeddings(row)
+    collate_records([row], torch.Generator().manual_seed(7), "cpu", vocabulary=vocabulary)
+    pq.write_table(table.slice(0, table.num_rows - 1), row.embedding_file)
+    with pytest.raises(ValueError, match="changed since the startup check"):
+        collate_records([row], torch.Generator().manual_seed(7), "cpu", vocabulary=vocabulary)
 
 
 @pytest.mark.parametrize("kind,match", [

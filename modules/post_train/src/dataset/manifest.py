@@ -250,3 +250,16 @@ def load_embeddings(row: Record) -> NDArray[np.float32]:
             f"{row.id}: expected finite, nonzero float32[L,{spec.dimension}] targets."
         )
     return values
+
+
+def read_embeddings(row: Record) -> NDArray[np.float32]:
+    """Fast per-batch read of feature columns from a file already checked by load_embeddings."""
+    spec = row.embedding_spec
+    table = pq.read_table(row.embedding_file, columns=list(spec.feature_columns))
+    values = np.column_stack([table[name].to_numpy() for name in spec.feature_columns])
+    if values.dtype != np.float32 or values.shape != (
+        len(row.sequence),
+        spec.dimension,
+    ):
+        raise ValueError(f"{row.id}: embedding file changed since the startup check.")
+    return values
