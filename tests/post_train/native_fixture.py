@@ -159,7 +159,7 @@ def train():
                 "random_replace_probability": 0.0,
             },
             "training": {
-                **config.training.model_dump(), "batch_size": 32, "microbatch_size": 8,
+                **config.training.model_dump(), "epochs": 2, "batch_size": 48, "microbatch_size": 8,
                 "betas": (0.8, 0.9), "weight_decay": 0.02, "gradient_clip": 0.5,
                 "validation_interval": 1,
             },
@@ -167,7 +167,10 @@ def train():
         })
     run_record = latent_alignment.run(config)
     assert run_record["status"] == "completed"
-    assert run_record["results"]["training"]["steps"] == 64 // config.training.batch_size
+    expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
+    epochs = config.training.epochs
+    assert run_record["results"]["training"]["steps"] == epochs * (64 // config.training.batch_size)
+    assert run_record["results"]["training"]["dropped_proteins_per_epoch"] == 64 % config.training.batch_size
     assert run_record["results"]["training"]["proteins"] == 64
     assert run_record["provenance"]["dataset_metadata"]["preparation_note"] == "producer provenance is preserved"
     resolved = run_record["config"]
@@ -182,8 +185,14 @@ def train():
     assert run_record["results"]["validation"]["mlm"] > 0
     assert run_record["checkpoint"]["path"] == str(output / "amplify")
     assert json.loads((output / "run.json").read_text()) == run_record
-    assert {path.name for path in output.iterdir()} == {"amplify", "run.json"}
-    expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
+    assert {path.name for path in output.iterdir()} == {
+        "amplify", "run.json", *(f"epoch_{epoch}" for epoch in range(1, epochs))
+    }
+    assert [entry["epoch"] for entry in run_record["checkpoints"]] == list(range(1, epochs + 1))
+    assert run_record["checkpoints"][-1]["path"] == str(output / "amplify")
+    for entry in run_record["checkpoints"][:-1]:
+        assert (Path(entry["path"]) / expected_source).is_file()
+        assert "latent" in entry["validation"]
     assert (output / "amplify" / expected_source).is_file()
     assert not (output / "amplify/unrelated.py").exists()
     if sys.argv[3] == "single":

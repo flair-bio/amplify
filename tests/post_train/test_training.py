@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from modules.post_train.src.config import AlignmentConfig, MLMConfig, TrainingConfig
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.trainers.latent_alignment import (
-    cached_backward, capture_rng, gradient_norms, make_optimizer, seed_everything, validation_mlm,
+    cached_backward, capture_rng, gradient_norms, make_optimizer, seed_everything, validate,
 )
 
 
@@ -70,17 +70,20 @@ def assert_rng_equal(expected, actual):
     assert torch.equal(expected[2], actual[2])
 
 
-@pytest.mark.parametrize("empty_mlm,nondefault,pool_microbatches", [
-    (False, False, 4),
-    (False, True, 2),
-    (True, True, 4),
+@pytest.mark.parametrize("empty_mlm,nondefault,pool_microbatches,loss", [
+    (False, False, 4, "infonce"),
+    (False, True, 2, "infonce"),
+    (True, True, 4, "infonce"),
+    (False, False, 4, "siglip"),
+    (False, True, 2, "siglip"),
 ])
-def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, pool_microbatches):
+def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, pool_microbatches, loss):
     seed_everything(29)
     alignment = AlignmentConfig(
         projection_dim=7, loss_weight=0.2, initial_temperature=0.2,
         min_inverse_temperature=8.0,
     ) if nondefault else AlignmentConfig()
+    alignment = alignment.model_copy(update={"loss": loss, "initial_bias": -2.0})
     mlm_weight = 0.4 if nondefault else 1.0
     options = TrainingConfig(
         encoder_lr=2e-5, head_lr=2e-3, betas=(0.8, 0.9),
@@ -108,8 +111,12 @@ def test_dense_vs_cached_loss_gradients_update_and_rng(empty_mlm, nondefault, po
         structure = torch.cat([output["structure"] for output in outputs[begin:begin + pool_microbatches]])
         logits = direct.logit_scale.exp().clamp_min(alignment.min_inverse_temperature) * (sequence @ structure.T)
         target = torch.arange(len(sequence))
-        latent = latent + (len(sequence) / total_residues) * (
-            F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
+        if loss == "siglip":
+            labels = 2 * torch.eye(len(sequence), dtype=logits.dtype) - 1
+            pool_loss = -F.logsigmoid(labels * (logits + direct.logit_bias)).sum() / len(sequence)
+        else:
+            pool_loss = (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
+        latent = latent + (len(sequence) / total_residues) * pool_loss
     (mlm_weight * mlm + alignment.loss_weight * latent).backward()
     direct_rng = capture_rng(torch.device("cpu"))
 
@@ -183,21 +190,57 @@ def test_validation_is_fixed_and_preserves_rng_and_mode(prepared_factory, vocabu
     from modules.post_train.src.dataset.manifest import load_manifest
 
     validation = load_manifest(manifest).validation
-    model = AlignmentModel(TinyStudent(), teacher_dim=1024).train()
+    model = AlignmentModel(TinyStudent(), teacher_dim=7).train()
     mlm = MLMConfig(mask_probability=mask_probability)
     seed_everything(91)
     rng = capture_rng(torch.device("cpu"))
-    first = validation_mlm(model, validation, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
+    first = validate(model, validation, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
     assert model.training
     assert_rng_equal(rng, capture_rng(torch.device("cpu")))
-    assert first == validation_mlm(model, validation, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
+    assert first == validate(model, validation, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
     assert first["masked_residues"] > 0
     assert first["proteins"] == len(validation)
+    assert first["aligned_residues"] == sum(len(row.sequence) for row in validation)
+    assert 0 <= first["retrieval_accuracy"] <= 1
     if mask_probability == 1:
         assert first["masked_residues"] == sum(len(row.sequence) for row in validation)
         many_records = [validation[0]] * 33
-        full_validation = validation_mlm(
+        full_validation = validate(
             model, many_records, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm
         )
         assert full_validation["proteins"] == len(many_records)
         assert full_validation["masked_residues"] == sum(len(row.sequence) for row in many_records)
+
+
+@pytest.mark.parametrize("pool_proteins,microbatch_size", [(1, 1), (2, 1), (2, 2)])
+def test_validation_latent_matches_direct_pools(prepared_factory, vocabulary, pool_proteins, microbatch_size):
+    manifest, _, _ = prepared_factory(lengths=(64, 5, 9))
+    from modules.post_train.src.dataset.collator import collate_records
+    from modules.post_train.src.dataset.manifest import load_manifest
+
+    validation = load_manifest(manifest).validation
+    seed_everything(5)
+    model = AlignmentModel(TinyStudent(), teacher_dim=7).eval()
+    ordered = sorted(validation, key=lambda row: (row.source, row.id))
+    loss, correct, residues = 0.0, 0, 0
+    with torch.no_grad():
+        for begin in range(0, len(ordered), pool_proteins):
+            batch = collate_records(
+                ordered[begin:begin + pool_proteins], torch.Generator().manual_seed(0), "cpu",
+                vocabulary=vocabulary,
+            )
+            output = forward(model, batch)
+            logits = model.logit_scale.exp() * (output["sequence"] @ output["structure"].T)
+            target = torch.arange(len(logits))
+            loss += len(logits) * float(F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
+            correct += int((logits.argmax(dim=-1) == target).sum())
+            residues += len(logits)
+    metrics = validate(
+        model, validation, 17, torch.device("cpu"), vocabulary=vocabulary,
+        pool_proteins=pool_proteins, microbatch_size=microbatch_size, anchor_chunk_size=3,
+    )
+    assert metrics["aligned_residues"] == residues
+    assert metrics["latent"] == pytest.approx(loss / residues, rel=1e-5)
+    if microbatch_size == pool_proteins:
+        # Homopolymer fixtures tie in argmax, so only identical batching is bitwise comparable.
+        assert metrics["retrieval_accuracy"] == correct / residues

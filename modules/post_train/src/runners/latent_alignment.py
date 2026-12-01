@@ -1,4 +1,4 @@
-"""One-pass MLM plus latent-alignment lifecycle, diagnostics and native export."""
+"""Multi-epoch MLM plus latent-alignment lifecycle, diagnostics and native export."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from modules.post_train.src.trainers.latent_alignment import (
     gradient_norms,
     make_optimizer,
     seed_everything,
-    validation_mlm,
+    validate,
 )
 from modules.post_train.src.utils.tracking import (
     log_wandb,
@@ -70,9 +70,15 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         len(validation),
         prepared.embedding_spec.dimension,
     )
-    if len(train) % options.batch_size:
-        raise ValueError(
-            "Training count must divide batch_size exactly: no dropping or repetition."
+    steps_per_epoch, dropped = divmod(len(train), options.batch_size)
+    if not steps_per_epoch:
+        raise ValueError("training.batch_size exceeds the number of training proteins.")
+    if dropped:
+        logger.warning(
+            "Dropping %d of %d training proteins per epoch (reshuffled each epoch) "
+            "to keep full batches.",
+            dropped,
+            len(train),
         )
     checkpoint = config.student.checkpoint.expanduser().resolve(strict=True)
     for input_root in (checkpoint, prepared.manifest.parent):
@@ -123,21 +129,36 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         "status": "running",
         "config": resolved,
         "provenance": provenance,
+        "checkpoints": [],
     }
     run_path = output / "run.json"
     run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")
-    order = torch.randperm(
-        len(train), generator=torch.Generator().manual_seed(config.seed)
-    ).tolist()
-    steps = len(train) // options.batch_size
+    shuffler = torch.Generator().manual_seed(config.seed)
+    steps = options.epochs * steps_per_epoch
     logger.info(
-        "Starting %d updates (batch %d, pool %d, microbatch %d); output: %s",
+        "Starting %d updates over %d epochs (batch %d, pool %d, microbatch %d); "
+        "output: %s",
         steps,
+        options.epochs,
         options.batch_size,
         alignment.pool_proteins,
         options.microbatch_size,
         output,
     )
+
+    def validate_model() -> dict[str, Any]:
+        return validate(
+            model,
+            validation,
+            config.seed,
+            device,
+            vocabulary=vocabulary,
+            mlm=config.mlm,
+            pool_proteins=alignment.pool_proteins,
+            microbatch_size=options.microbatch_size,
+            anchor_chunk_size=options.anchor_chunk_size,
+        )
+
     final_training_metrics: dict[str, Any] = {}
     final_validation_metrics: dict[str, Any] = {}
     started = time.perf_counter()
@@ -151,24 +172,23 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             dynamic_ncols=True,
         ) as progress,
     ):
-        latest_validation_mlm: float | None = None
         progress.set_description_str("Validating (initial)")
-        initial_validation = validation_mlm(
-            model,
-            validation,
-            config.seed,
-            device,
-            vocabulary=vocabulary,
-            mlm=config.mlm,
-        )
+        initial_validation = validate_model()
         initial_row = {"step": 0, "validation": initial_validation}
         log_wandb(wandb_metrics(initial_row), step=initial_row["step"], device=device)
-        latest_validation_mlm = initial_validation["mlm"]
+        latest_validation = {
+            f"val_{key}": f"{initial_validation[key]:.4f}" for key in ("mlm", "latent")
+        }
         progress.set_description_str("Post-training")
-        progress.set_postfix({"val_mlm": f"{latest_validation_mlm:.4f}"}, refresh=False)
+        progress.set_postfix(latest_validation, refresh=False)
         for step in range(steps):
             begin = time.perf_counter()
-            indices = order[step * options.batch_size : (step + 1) * options.batch_size]
+            epoch, epoch_step = divmod(step, steps_per_epoch)
+            if not epoch_step:
+                order = torch.randperm(len(train), generator=shuffler).tolist()
+            indices = order[
+                epoch_step * options.batch_size : (epoch_step + 1) * options.batch_size
+            ]
             batches = [
                 collate_records(
                     [
@@ -203,52 +223,74 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             optimizer.step()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+            epoch_end = epoch_step + 1 == steps_per_epoch
             row = {
                 "step": step + 1,
+                "epoch": epoch + 1,
                 **metrics,
                 "gradient_norm": float(norm),
                 "step_seconds": time.perf_counter() - begin,
                 "encoder_lr": options.encoder_lr,
                 "head_lr": options.head_lr,
             }
-            if (step + 1) % options.validation_interval == 0 or step + 1 == steps:
+            if (step + 1) % options.validation_interval == 0 or epoch_end:
                 progress.set_description_str(f"Validating (step {step + 1})")
-                row["validation"] = validation_mlm(
-                    model,
-                    validation,
-                    config.seed,
-                    device,
-                    vocabulary=vocabulary,
-                    mlm=config.mlm,
-                )
+                row["validation"] = validate_model()
             final_training_metrics = {
                 key: row[key] for key in ("mlm", "latent", "total")
             }
             if "validation" in row:
                 final_validation_metrics = row["validation"]
-                latest_validation_mlm = row["validation"]["mlm"]
+                latest_validation = {
+                    f"val_{key}": f"{row['validation'][key]:.4f}"
+                    for key in ("mlm", "latent")
+                }
             log_wandb(wandb_metrics(row), step=row["step"], device=device)
             postfix = {
                 key: f"{row[key]:.4f}"
                 for key in ("total", "mlm", "latent")
                 if key in row
             }
-            if latest_validation_mlm is not None:
-                postfix["val_mlm"] = f"{latest_validation_mlm:.4f}"
+            postfix.update(latest_validation)
             progress.set_description_str("Post-training")
             progress.set_postfix(postfix, refresh=False)
             progress.update(row["step"] - progress.n)
             del batches
+            if epoch_end and epoch + 1 < options.epochs:
+                progress.set_description_str(f"Exporting (epoch {epoch + 1})")
+                saved = export_student(model, checkpoint, output / f"epoch_{epoch + 1}")
+                model.train()
+                run_record["checkpoints"].append(
+                    {
+                        "epoch": epoch + 1,
+                        "step": step + 1,
+                        "path": str(saved),
+                        "validation": row["validation"],
+                    }
+                )
+                run_path.write_text(
+                    json.dumps(run_record, indent=2, allow_nan=False) + "\n"
+                )
         progress.set_description_str("Exporting")
         export = export_student(model, checkpoint, output)
         run_record["checkpoint"] = {
             "path": str(export),
-            "selection": "final_after_one_epoch",
+            "selection": f"final_after_{options.epochs}_epochs",
         }
+        run_record["checkpoints"].append(
+            {
+                "epoch": options.epochs,
+                "step": steps,
+                "path": str(export),
+                "validation": final_validation_metrics,
+            }
+        )
         run_record["results"] = {
             "training": {
                 "steps": steps,
+                "epochs": options.epochs,
                 "proteins": len(train),
+                "dropped_proteins_per_epoch": dropped,
                 "residues": sum(len(row.sequence) for row in train),
                 "metrics": final_training_metrics,
             },

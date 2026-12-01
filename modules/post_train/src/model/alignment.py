@@ -147,6 +147,11 @@ class AlignmentModel(nn.Module):
         self.logit_scale = nn.Parameter(
             torch.tensor(-math.log(self.alignment.initial_temperature))
         )
+        self.logit_bias = (
+            nn.Parameter(torch.tensor(self.alignment.initial_bias))
+            if self.alignment.loss == "siglip"
+            else None
+        )
 
     def forward(self, batch: Batch) -> dict[str, torch.Tensor]:
         masked = self.student(

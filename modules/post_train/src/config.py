@@ -51,11 +51,14 @@ class WandbConfig(BaseModel):
 class AlignmentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    loss: Literal["infonce", "siglip"] = "infonce"
     projection_dim: int = Field(512, gt=0)
     pool_proteins: int = Field(256, gt=0)
     loss_weight: float = Field(0.5, ge=0, allow_inf_nan=False)
     initial_temperature: float = Field(0.07, gt=0, allow_inf_nan=False)
     min_inverse_temperature: float = Field(0.01, gt=0, allow_inf_nan=False)
+    # SigLIP only: initial value of the learnable logit bias.
+    initial_bias: float = Field(-10.0, allow_inf_nan=False)
 
 
 class MLMConfig(BaseModel):
@@ -82,6 +85,7 @@ class TrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     device: str = "auto"
+    epochs: int = Field(1, gt=0)
     batch_size: int = Field(256, gt=0)
     microbatch_size: int = Field(16, gt=0)
     encoder_lr: float = Field(3e-6, gt=0, allow_inf_nan=False)
