@@ -87,10 +87,8 @@ Each optimizer update combines two objectives:
    projections map both representations into a shared, L2-normalized space.
    Symmetric InfoNCE pulls matching pairs together and contrasts them against
    every other residue in the same protein pool, including same-protein residues.
-   Alternatively, `alignment.loss=siglip` uses the SigLIP sigmoid loss: every
-   sequence/structure residue pair in the pool is scored independently as a match
-   or non-match, with a learnable temperature and bias (`alignment.initial_bias`,
-   default -10; the SigLIP paper also uses `alignment.initial_temperature=0.1`).
+   Alternatively, `alignment.loss=siglip` uses the SigLIP sigmoid loss, which
+   scores every sequence/structure residue pair in the pool independently.
 
 ```text
 loss = mlm.loss_weight * MLM loss
@@ -103,46 +101,28 @@ The entire native sequence model, including its MLM decoder, is updated
 alongside the new projections and temperature. Structure embeddings remain
 fixed; **no teacher encoder is loaded**.
 
-Set `mlm.loss_weight=0` for **latent-only** training. The masked MLM forward is
-then skipped entirely (about half the compute per update), so the MLM decoder
-and final normalization are not updated and training logs no `mlm` loss.
-Validation still reports MLM as a health check.
+Set `mlm.loss_weight=0` for **latent-only** training, which skips the MLM
+forward and roughly halves the compute per update.
 
 Training runs for `training.epochs` passes over the training split (default 1),
-reshuffling each epoch. Each epoch has
-`floor(number_of_training_proteins / training.batch_size)` updates; the leftover
-proteins are dropped for that epoch (a warning reports how many). The student is
-exported after **every epoch**, and the learning rate is constant, so the export
-after epoch *k* is equivalent to a *k*-epoch run. Choose among exports with
-downstream evaluation. There is no early stopping, automatic checkpoint selection,
-learning-rate schedule or optimizer resume.
-
-Set `training.max_steps` to train for a fixed number of updates instead (for
-example a few hundred, to limit overfitting). It overrides `training.epochs`;
-data is still reshuffled at each epoch boundary, each completed epoch is still
-exported, and the run validates and exports at its last update even when that
-falls mid-epoch.
+reshuffled each epoch; proteins that do not fill a last batch are skipped for
+that epoch. To train for a fixed number of updates instead (for example a short
+run to limit overfitting), set `training.max_steps`, which overrides
+`training.epochs`. The student is exported after every epoch and at the end of
+training.
 
 ### Design choices
 
 These differ deliberately from the reference paper and its legacy code:
 
 - **Pre-norm alignment features.** Sequence features are taken just *before* the
-  encoder's final normalization (legacy code used the post-norm last layer). The
-  final normalization therefore receives no alignment gradient, while downstream
-  evaluation reads the post-norm `last_hidden_state`.
+  encoder's final normalization, rather than from the post-norm last layer.
 - **Large contrastive pool.** Negatives come from a pool of
-  `alignment.pool_proteins` proteins (default 256), spread across microbatches
-  with a two-pass gradient cache, rather than a single per-device microbatch of
-  8 proteins. Contrasting against negatives from every microbatch is intended;
-  smaller pools remain configurable.
+  `alignment.pool_proteins` proteins (default 256) spread across microbatches,
+  using a gradient cache to keep memory low.
 - **Separate clean forward.** Alignment features come from an unmasked forward,
-  separate from the masked MLM forward (the paper and legacy code use the masked
-  input). This costs an extra student forward per microbatch when MLM is enabled;
-  its rationale is still to be confirmed.
-- **Single device.** Training runs on one GPU (or CPU for small checks), with
-  bf16 autocast on CUDA. There is no multi-GPU or distributed support, unlike
-  `pretrain` and `evaluate`.
+  separate from the masked MLM forward.
+- **Single device.** Training runs on one GPU (or CPU for small checks).
 
 ## Configure a run
 
@@ -196,20 +176,18 @@ protein counter during validation. Final training and validation metrics are sav
 `run.json`; per-update curves are sent to W&B when enabled.
 
 Validation runs **before training, every `training.validation_interval` updates,
-and at the end of every epoch**. It evaluates every validation protein, with fixed
-corruption masks and deterministic source/ID ordering, in microbatches of
-`training.microbatch_size`. It reports:
+and at the end of every epoch and of training**. It evaluates every validation
+protein with fixed masks and reports:
 
 - `mlm`, `balanced_mlm` and per-source `sources/*`: the **unweighted MLM loss**;
-- `latent`: the configured alignment loss (InfoNCE or SigLIP), computed over fixed
-  pools of `alignment.pool_proteins` validation proteins (the last pool may be smaller);
+- `latent`: the configured alignment loss (InfoNCE or SigLIP) over pools of
+  `alignment.pool_proteins` validation proteins;
 - `retrieval_accuracy`: the fraction of residues whose sequence projection
   ranks its own structure embedding first within the pool.
 
-The latent value depends on the pool size and the loss, so compare it only across
-runs with the same `alignment.pool_proteins` and `alignment.loss`; retrieval
-accuracy is comparable across losses. None of these measure downstream performance.
-Validation does not choose a checkpoint or determine when training ends.
+Compare `latent` only across runs with the same pool size and loss; retrieval
+accuracy is comparable across losses. These are health checks, not measures of
+downstream performance.
 
 ### Enable Weights & Biases
 
@@ -260,10 +238,7 @@ and relative embedding path.
 Only `parquet_per_protein_v1` is supported. Each file contains one row per
 residue, row-identity columns and float32 embedding features.
 `metadata.embedding_schema.feature_columns` defines their order and dimension.
-Every file is checked once at startup, before the model loads, for schema,
-metadata, finite nonzero values and residue identity; a bad file stops the run
-immediately. Batches then read only the feature columns. Input file checksums
-are not computed or verified.
+Every file is checked at startup, so a bad file stops the run before training.
 
 Teacher details in `metadata.structural_teacher` are optional provenance, not
 training settings. No teacher identity is required.
