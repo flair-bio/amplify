@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_device(requested: str) -> torch.device:
-    if requested == "auto":
+    if requested in ("auto", "cuda"):
         if not torch.cuda.is_available():
             raise ValueError(
                 "No CUDA GPU is available. Run on a GPU allocation or explicitly "

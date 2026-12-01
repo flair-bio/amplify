@@ -40,6 +40,14 @@ def test_missing_gpu_fails_before_loading_data_or_creating_outputs(tmp_path, mon
     assert not output.exists()
 
 
+@pytest.mark.parametrize("requested", ["auto", "cuda"])
+def test_unindexed_cuda_device_resolves_to_first_gpu(requested, monkeypatch):
+    monkeypatch.setattr(latent_alignment.torch.cuda, "is_available", lambda: True)
+    assert latent_alignment.resolve_device(requested) == latent_alignment.torch.device(
+        "cuda:0"
+    )
+
+
 def test_bad_embedding_file_fails_before_loading_student_or_creating_outputs(
     prepared_factory, tmp_path, monkeypatch
 ):
