@@ -11,7 +11,7 @@ def test_cli_dispatches_validated_config_to_latent_runner(monkeypatch):
     runner = Mock(return_value={"completed": True})
     monkeypatch.setattr(latent_alignment, "run", runner)
     run_post_train.main([
-        "modules/post_train/configs/latent_alignment.yaml",
+        "modules/post_train/configs/config.yaml",
         "student.checkpoint=/unused/student",
         "dataset.path=/unused/data",
         "output_dir=/unused/output",

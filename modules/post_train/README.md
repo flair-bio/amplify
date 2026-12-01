@@ -22,7 +22,7 @@ BF16-capable CUDA GPU.
 
 ```bash
 uv run --extra post_train python -m modules.post_train.src.run_post_train \
-  modules/post_train/configs/latent_alignment.yaml \
+  modules/post_train/configs/config.yaml \
   student.checkpoint=/absolute/path/to/native-amplify \
   student.trust_remote_code=true \
   dataset.path=/absolute/path/to/miae-l-embeddings \
@@ -114,7 +114,7 @@ learning-rate schedule or optimizer resume.
 
 ## Configure a run
 
-Edit [`configs/latent_alignment.yaml`](configs/latent_alignment.yaml), or append
+Edit [`configs/config.yaml`](configs/config.yaml), or append
 `key=value` overrides to the command. YAML files merge left to right, followed by
 terminal overrides. Relative paths resolve from your shell's working directory.
 

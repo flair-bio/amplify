@@ -43,14 +43,14 @@ def test_rejects_manifest_outside_dataset():
 
 def test_recipe_uses_one_full_batch_pool():
     recipe = load_and_parse(
-        "modules/post_train/configs/latent_alignment.yaml", PostTrainingConfig,
+        "modules/post_train/configs/config.yaml", PostTrainingConfig,
     )
     assert recipe.alignment.pool_proteins == recipe.training.batch_size
 
 
 def test_yaml_accepts_nondefault_pool_and_recipe():
     config = load_and_parse(
-        "modules/post_train/configs/latent_alignment.yaml", PostTrainingConfig,
+        "modules/post_train/configs/config.yaml", PostTrainingConfig,
         overrides=[
             "alignment.pool_proteins=12", "alignment.projection_dim=24",
             "alignment.loss_weight=0.2", "alignment.initial_temperature=0.2",
