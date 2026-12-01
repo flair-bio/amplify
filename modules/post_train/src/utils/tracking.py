@@ -10,7 +10,7 @@ from typing import Any, cast
 import torch
 
 from modules.post_train.src.config import PostTrainingConfig
-from modules.post_train.src.trainers.latent_alignment import capture_rng, restore_rng
+from modules.post_train.src.utils.seed import capture_rng, restore_rng
 
 
 def wandb_metrics(row: dict[str, Any]) -> dict[str, float | int]:

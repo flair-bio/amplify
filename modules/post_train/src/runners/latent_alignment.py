@@ -26,9 +26,9 @@ from modules.post_train.src.trainers.latent_alignment import (
     cached_backward,
     gradient_norms,
     make_optimizer,
-    seed_everything,
     validate,
 )
+from modules.post_train.src.utils.seed import seed_everything
 from modules.post_train.src.utils.tracking import (
     log_wandb,
     wandb_metrics,

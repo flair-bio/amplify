@@ -12,8 +12,9 @@ from torch.nn import functional as F
 from modules.post_train.src.config import AlignmentConfig, MLMConfig, TrainingConfig
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.trainers.latent_alignment import (
-    cached_backward, capture_rng, gradient_norms, make_optimizer, seed_everything, validate,
+    cached_backward, gradient_norms, make_optimizer, validate,
 )
+from modules.post_train.src.utils.seed import capture_rng, seed_everything
 
 
 class TinyBackbone(nn.Module):

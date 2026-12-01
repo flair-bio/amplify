@@ -13,7 +13,7 @@ from modules.post_train.src.utils.tracking import (
     wandb_metrics,
     wandb_run,
 )
-from modules.post_train.src.trainers.latent_alignment import capture_rng
+from modules.post_train.src.utils.seed import capture_rng
 
 
 @pytest.fixture
