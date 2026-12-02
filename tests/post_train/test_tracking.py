@@ -12,10 +12,25 @@ from modules.post_train.src.config import PostTrainingConfig, WandbConfig
 from modules.post_train.src.trainers.latent_alignment import capture_rng
 from modules.post_train.src.utils.tracking import (
     LocalMetrics,
+    RecordTrace,
     log_wandb,
     wandb_metrics,
     wandb_run,
 )
+
+
+def test_record_trace_preserves_order_and_cluster_ids(tmp_path):
+    path = tmp_path / "sampled_records.jsonl"
+    with RecordTrace(path) as trace:
+        trace.log(1, ["id_b", "id_a"], cluster_ids=["clu_2", "clu_1"])
+        trace.log(2, ["id_a", "id_c"])
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rows == [
+        {"step": 1, "record_ids": ["id_b", "id_a"], "cluster_ids": ["clu_2", "clu_1"]},
+        {"step": 2, "record_ids": ["id_a", "id_c"]},
+    ]
+    with pytest.raises(FileExistsError), RecordTrace(path):
+        pass
 
 
 def test_local_metrics_flush_and_preserve_rows_on_failure(tmp_path):

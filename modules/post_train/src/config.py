@@ -103,6 +103,7 @@ class TrainingConfig(BaseModel):
     validation_interval: int = Field(25, gt=0)
     anchor_chunk_size: int = Field(256, gt=0)
     max_steps: int | None = Field(None, gt=0)
+    sampling_policy: Literal["uniform_record", "cluster_balanced"] = "uniform_record"
 
     @model_validator(mode="after")
     def validate_device(self) -> TrainingConfig:
@@ -116,6 +117,7 @@ class PostTrainingConfig(BaseModel):
 
     method: Literal["latent_alignment"] = "latent_alignment"
     seed: int = Field(42, ge=0, lt=2**32)
+    sampling_seed: int | None = Field(None, ge=0, lt=2**32)
     student: StudentConfig
     dataset: DatasetConfig
     output_dir: Path
@@ -125,6 +127,10 @@ class PostTrainingConfig(BaseModel):
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     wandb: WandbConfig = Field(default_factory=WandbConfig)
 
+    @property
+    def effective_sampling_seed(self) -> int:
+        return self.seed if self.sampling_seed is None else self.sampling_seed
+
     @model_validator(mode="after")
     def validate_batches(self) -> PostTrainingConfig:
         pool = self.alignment.pool_proteins
@@ -133,6 +139,16 @@ class PostTrainingConfig(BaseModel):
                 "training.batch_size must be a multiple of alignment.pool_proteins; "
                 "training.microbatch_size must divide alignment.pool_proteins."
             )
+        if self.training.sampling_policy == "cluster_balanced":
+            if self.dataset.kind != "backbone_pool":
+                raise ValueError(
+                    "cluster_balanced sampling is only supported for "
+                    "dataset.kind='backbone_pool'."
+                )
+            if self.training.max_steps is None:
+                raise ValueError(
+                    "cluster_balanced sampling requires training.max_steps."
+                )
         return self
 
 

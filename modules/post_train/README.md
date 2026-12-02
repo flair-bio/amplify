@@ -156,6 +156,8 @@ The supplied YAML uses:
 | `training.head_lr` | `1e-3` | Learning rate for projections and temperature |
 | `training.validation_interval` | 25 | Optimizer updates between diagnostic validations |
 | `training.max_steps` | `null` | Optional update limit for seeded batch sampling |
+| `training.sampling_policy` | `uniform_record` | `uniform_record` or `cluster_balanced` (requires `backbone_pool`, `max_steps`, and cluster sidecars) |
+| `sampling_seed` | `null` | Optional seed for training batch sampling (defaults to `seed`) |
 | `dataset.kind` | `precomputed_embeddings` | Use existing targets or the validated backbone pool |
 
 Precomputed-embedding training without a step limit requires the training count
@@ -178,7 +180,12 @@ random-number generators are seeded; cuDNN deterministic mode is enabled, but
 PyTorch's global deterministic-algorithms mode is not forced. Exact repeatability
 across runs, hardware or software versions is not guaranteed.
 Override the top-level seed with `seed=123`; it controls initialization,
-training randomness and diagnostic validation masking.
+training randomness and diagnostic validation masking. Set `sampling_seed`
+independently to hold record sampling fixed while varying training seeds (or
+vice versa). When `ablation_metadata` sidecars (`quality_metadata.parquet`,
+`training_clusters.parquet`, and audit/completion markers) are present in a
+backbone pool, they are validated by record ID, recorded in `run.json`, and
+used for `training.sampling_policy=cluster_balanced`.
 
 ## Monitor training and validation
 
@@ -277,8 +284,10 @@ independence: audit homology and downstream benchmark overlap separately.
 
 ```text
 <output_dir>/
-  amplify/             # Standalone native model, tokenizer and code
-  run.json             # Resolved settings, provenance and final metrics
+  amplify/               # Standalone native model, tokenizer and code
+  run.json               # Resolved settings, provenance and final metrics
+  metrics.jsonl          # Per-step training and validation metrics
+  sampled_records.jsonl  # Per-step ordered sampled record IDs (and cluster IDs when available)
 ```
 
 Pass **`<output_dir>/amplify`** to downstream evaluation as the model checkpoint.

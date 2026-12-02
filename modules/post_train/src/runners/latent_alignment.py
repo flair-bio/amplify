@@ -26,12 +26,14 @@ from modules.post_train.src.trainers.latent_alignment import (
     cached_backward,
     gradient_norms,
     make_optimizer,
+    sample_cluster_balanced_indices,
     sample_training_indices,
     seed_everything,
     validation_mlm,
 )
 from modules.post_train.src.utils.tracking import (
     LocalMetrics,
+    RecordTrace,
     gpu_memory_metrics,
     log_wandb,
     wandb_metrics,
@@ -55,7 +57,8 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             "set training.device=cpu for bounded checks."
         )
     run_path = output / "run.json"
-    with load_data_source(config.dataset) as source:
+    require_clusters = config.training.sampling_policy == "cluster_balanced"
+    with load_data_source(config.dataset, require_clusters=require_clusters) as source:
         try:
             return _run(config, source, device, output)
         except BaseException as error:
@@ -117,6 +120,15 @@ def _run(
         )
     if train_count < options.batch_size:
         raise ValueError("The training split must contain at least one full batch.")
+    if options.sampling_policy == "cluster_balanced":
+        if source.training_clusters is None:
+            raise ValueError(
+                "cluster_balanced sampling requires validated training cluster metadata."
+            )
+        if source.training_clusters.cluster_count < options.batch_size:
+            raise ValueError(
+                "A training batch cannot exceed the number of eligible training clusters."
+            )
     if config.training.max_steps is None:
         steps = train_count // options.batch_size
         if steps < 1:
@@ -174,8 +186,10 @@ def _run(
     optimizer = make_optimizer(model, options)
     # Reset model-initialization RNG consumption before seeded training batches.
     seed_everything(config.seed)
+    sampling_seed = config.effective_sampling_seed
     output.mkdir(parents=True, exist_ok=False)
     resolved = config.model_dump(mode="json")
+    resolved["sampling_seed"] = sampling_seed
     resolved["training"]["device"] = str(device)
     resolved["output_dir"] = str(output)
     resolved["student"]["checkpoint"] = str(checkpoint)
@@ -190,6 +204,11 @@ def _run(
         "hub_revision": source.hub_revision,
         "dataset_metadata": source.metadata,
         "student_checkpoint": str(checkpoint),
+        "sampling_policy": options.sampling_policy,
+        "seeds": {
+            "training": config.seed,
+            "sampling": sampling_seed,
+        },
     }
     if teacher_checkpoint is not None:
         provenance["structural_teacher"] = {"checkpoint": str(teacher_checkpoint)}
@@ -198,29 +217,37 @@ def _run(
         "config": resolved,
         "provenance": provenance,
         "metrics_file": "metrics.jsonl",
+        "record_trace_file": "sampled_records.jsonl",
     }
     run_path = output / "run.json"
     run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")
     order = (
         torch.randperm(
-            train_count, generator=torch.Generator().manual_seed(config.seed)
+            train_count, generator=torch.Generator().manual_seed(sampling_seed)
         ).numpy()
         if config.training.max_steps is None
         else None
     )
-    sample_rng = random.Random(config.seed)
+    sample_rng = random.Random(sampling_seed)
     logger.info(
-        "Starting %d updates (batch %d, pool %d, microbatch %d%s); output: %s",
+        "Starting %d updates (batch %d, pool %d, microbatch %d, sampling=%s, "
+        "seed=%d, sampling_seed=%d%s); output: %s",
         steps,
         options.batch_size,
         alignment.pool_proteins,
         options.microbatch_size,
+        options.sampling_policy,
+        config.seed,
+        sampling_seed,
         f", max_steps={options.max_steps}" if options.max_steps is not None else "",
         output,
     )
     final_training_metrics: dict[str, Any] = {}
     final_validation_metrics: dict[str, Any] = {}
     processed_residues = 0
+    seen_record_ids: set[str] = set()
+    seen_cluster_ids: set[str] = set()
+    has_cluster_trace = False
     started = time.perf_counter()
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -228,6 +255,7 @@ def _run(
     model.train()
     with (
         LocalMetrics(output / "metrics.jsonl") as local_metrics,
+        RecordTrace(output / "sampled_records.jsonl") as record_trace,
         wandb_run(config, output, resolved, device),
         tqdm(
             total=steps,
@@ -264,14 +292,31 @@ def _run(
             begin = time.perf_counter()
             data_target_begin = begin
             if order is None:
-                indices = sample_training_indices(
-                    train_count, options.batch_size, sample_rng
-                )
+                if options.sampling_policy == "cluster_balanced":
+                    assert source.training_clusters is not None
+                    indices = sample_cluster_balanced_indices(
+                        source.training_clusters, options.batch_size, sample_rng
+                    )
+                else:
+                    indices = sample_training_indices(
+                        train_count, options.batch_size, sample_rng
+                    )
             else:
                 indices = order[
                     step * options.batch_size : (step + 1) * options.batch_size
                 ]
             rows = source.training_records(indices)
+            step_record_ids = [row.id for row in rows]
+            step_cluster_ids = source.training_cluster_ids(indices)
+            seen_record_ids.update(step_record_ids)
+            if step_cluster_ids is not None:
+                has_cluster_trace = True
+                seen_cluster_ids.update(step_cluster_ids)
+            record_trace.log(
+                step + 1,
+                step_record_ids,
+                cluster_ids=step_cluster_ids,
+            )
             batches = [
                 collate_records(
                     rows[micro : micro + options.microbatch_size],
@@ -325,6 +370,12 @@ def _run(
                 "encoder_lr": options.encoder_lr,
                 "head_lr": options.head_lr,
                 "sampled_proteins": (step + 1) * options.batch_size,
+                "unique_sampled_proteins": len(seen_record_ids),
+                **(
+                    {"unique_sampled_clusters": len(seen_cluster_ids)}
+                    if has_cluster_trace
+                    else {}
+                ),
                 "processed_residues": processed_residues,
                 "proteins_per_second": options.batch_size / step_seconds,
                 "residues_per_second": int(metrics["aligned_residues"]) / step_seconds,
@@ -387,6 +438,10 @@ def _run(
                 "steps": steps,
                 "proteins": train_count,
                 "sampled_proteins": steps * options.batch_size,
+                "unique_sampled_proteins": len(seen_record_ids),
+                "unique_sampled_clusters": (
+                    len(seen_cluster_ids) if has_cluster_trace else None
+                ),
                 "residues": processed_residues,
                 "records_not_used_in_full_pass": (
                     omitted_records if options.max_steps is None else None

@@ -44,6 +44,39 @@ class LocalMetrics:
             self._stream = None
 
 
+class RecordTrace:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._stream: IO[str] | None = None
+
+    def __enter__(self) -> Self:
+        self._stream = self.path.open("x", encoding="utf-8")
+        return self
+
+    def log(
+        self,
+        step: int,
+        record_ids: list[str],
+        *,
+        cluster_ids: list[str] | None = None,
+    ) -> None:
+        if self._stream is None:
+            raise RuntimeError("Record trace must be opened before logging.")
+        payload: dict[str, Any] = {
+            "step": step,
+            "record_ids": record_ids,
+        }
+        if cluster_ids is not None:
+            payload["cluster_ids"] = cluster_ids
+        self._stream.write(json.dumps(payload, allow_nan=False) + "\n")
+        self._stream.flush()
+
+    def __exit__(self, *_: object) -> None:
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+
+
 def gpu_memory_metrics(device: torch.device) -> dict[str, int]:
     if device.type != "cuda":
         return {}

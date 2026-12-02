@@ -65,8 +65,44 @@ def test_yaml_accepts_nondefault_pool_and_recipe():
     assert config.training.betas == (0.8, 0.9)
     assert config.training.device == "cpu"
     assert config.seed == 123
+    assert config.effective_sampling_seed == 123
     assert config.mlm.loss_weight == 0.25
     assert config.training.max_steps == 5
+
+
+def test_sampling_policy_and_sampling_seed_validation():
+    config = PostTrainingConfig(
+        seed=42,
+        sampling_seed=99,
+        student={"checkpoint": "/unused/student"},
+        dataset={"kind": "backbone_pool", "path": "/unused/data"},
+        output_dir="/unused/output",
+        alignment={"pool_proteins": 32},
+        training={
+            "batch_size": 128,
+            "microbatch_size": 2,
+            "max_steps": 10,
+            "sampling_policy": "cluster_balanced",
+        },
+    )
+    assert config.effective_sampling_seed == 99
+    assert config.training.sampling_policy == "cluster_balanced"
+
+    with pytest.raises(ValidationError, match="backbone_pool"):
+        PostTrainingConfig(
+            student={"checkpoint": "/unused/student"},
+            dataset={"kind": "precomputed_embeddings", "path": "/unused/data"},
+            output_dir="/unused/output",
+            training={"max_steps": 10, "sampling_policy": "cluster_balanced"},
+        )
+
+    with pytest.raises(ValidationError, match="max_steps"):
+        PostTrainingConfig(
+            student={"checkpoint": "/unused/student"},
+            dataset={"kind": "backbone_pool", "path": "/unused/data"},
+            output_dir="/unused/output",
+            training={"sampling_policy": "cluster_balanced"},
+        )
 
 
 def test_residue_mapping_and_corruption(prepared_factory, vocabulary):

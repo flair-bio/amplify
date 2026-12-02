@@ -13,6 +13,7 @@ from modules.post_train.src.dataset.backbone_pool import (
     VALID_RESIDUES,
     BackbonePool,
     BackboneRecord,
+    TrainingClusters,
     load_backbone_pool,
 )
 from modules.post_train.src.dataset.manifest import (
@@ -43,6 +44,22 @@ class DataSource:
         return [self.train[int(index)] for index in indices]
 
     @property
+    def training_clusters(self) -> TrainingClusters | None:
+        return self.pool.clusters if self.pool is not None else None
+
+    def training_cluster_ids(
+        self, indices: np.ndarray | list[int]
+    ) -> list[str] | None:
+        if self.pool is not None:
+            if self.pool.clusters is None:
+                return None
+            return self.pool.clusters.cluster_ids_for_indices(indices)
+        records = [self.train[int(index)] for index in indices]
+        if any(record.cluster_id is None for record in records):
+            return None
+        return [str(record.cluster_id) for record in records]
+
+    @property
     def manifest_path(self) -> Path:
         if self.pool is not None:
             return self.pool.manifest_path
@@ -58,12 +75,15 @@ class DataSource:
         if self.pool is None:
             assert self.prepared is not None
             return self.prepared.metadata
-        return {
+        metadata: dict[str, Any] = {
             "kind": "validated_backbone_pool",
             "split_counts": self.pool.split_counts,
             "eligible_training_records": self.pool.train_count,
             "fixed_validation_records": len(self.pool.validation),
         }
+        if self.pool.ablation_metadata is not None:
+            metadata["ablation_metadata"] = self.pool.ablation_metadata
+        return metadata
 
     def close(self) -> None:
         if self.pool is not None:
@@ -76,9 +96,11 @@ class DataSource:
         self.close()
 
 
-def load_data_source(config: DatasetConfig) -> DataSource:
+def load_data_source(
+    config: DatasetConfig, *, require_clusters: bool = False
+) -> DataSource:
     if config.kind == "backbone_pool":
-        pool = load_backbone_pool(config.path)
+        pool = load_backbone_pool(config.path, require_clusters=require_clusters)
         return DataSource(
             kind=config.kind,
             train=pool.train_rowids,

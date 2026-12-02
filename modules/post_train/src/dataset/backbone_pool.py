@@ -10,11 +10,23 @@ from pathlib import Path
 from typing import Any, Self
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from numpy.typing import NDArray
 
 INDEX_SCHEMA = 2
+ABLATION_METADATA_SCHEMA = 1
 BACKBONE_COLUMNS = ("id", "sequence", "residue_ids", "coordinates")
+QUALITY_METADATA_COLUMNS = (
+    "id",
+    "split",
+    "length",
+    "ptm",
+    "mean_plddt",
+    "uniprot_accession",
+)
+TRAINING_CLUSTER_COLUMNS = ("id", "cluster_id")
 SPLITS = ("train", "validation", "excluded")
 VALID_RESIDUES = frozenset("ACDEFGHIKLMNPQRSTVWY")
 PARQUET_CACHE_SIZE = 16
@@ -28,6 +40,26 @@ class BackboneRecord:
     coordinates: NDArray[np.float32]
     source: str = "atlas"
     split: str = "train"
+
+
+@dataclass(frozen=True)
+class TrainingClusters:
+    cluster_ids: tuple[str, ...]
+    record_cluster_codes: NDArray[np.int32]
+    offsets: NDArray[np.int64]
+    members: NDArray[np.int32]
+
+    @property
+    def cluster_count(self) -> int:
+        return len(self.cluster_ids)
+
+    def cluster_ids_for_indices(
+        self, indices: NDArray[np.int64] | list[int]
+    ) -> list[str]:
+        return [
+            self.cluster_ids[int(self.record_cluster_codes[int(index)])]
+            for index in indices
+        ]
 
 
 @dataclass(frozen=True)
@@ -55,6 +87,8 @@ class BackbonePool:
         shard_root: Path,
         manifest_path: Path,
         verify_mtime: bool,
+        clusters: TrainingClusters | None = None,
+        ablation_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.root = root
         self._index = index
@@ -68,6 +102,8 @@ class BackbonePool:
         self.shard_root = shard_root
         self.manifest_path = manifest_path
         self.verify_mtime = verify_mtime
+        self.clusters = clusters
+        self.ablation_metadata = ablation_metadata
 
     def close(self) -> None:
         if self._closed:
@@ -215,7 +251,291 @@ def _load_rows(
     return [loaded[reference.rowid] for reference in references]
 
 
-def load_backbone_pool(path: str | Path) -> BackbonePool:
+def _resolve_relative_path(root: Path, relative: Any, label: str) -> Path:
+    if not isinstance(relative, str) or not relative:
+        raise ValueError(f"Package {label} must be a relative path.")
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Package {label} must be a relative path.")
+    return root / path
+
+
+def _load_ablation_metadata(
+    root: Path,
+    index: sqlite3.Connection,
+    *,
+    packaged: bool,
+    manifest: dict[str, Any] | None,
+    marker: dict[str, Any],
+    index_stage: dict[str, Any],
+    split_counts: dict[str, int],
+    require_clusters: bool,
+) -> tuple[TrainingClusters | None, dict[str, Any] | None]:
+    if packaged:
+        assert manifest is not None
+        meta_entry = manifest.get("ablation_metadata")
+        if meta_entry is None:
+            if require_clusters:
+                raise FileNotFoundError(
+                    "Packaged backbone pool is missing ablation_metadata required "
+                    "for cluster-balanced sampling."
+                )
+            return None, None
+        if not isinstance(meta_entry, dict):
+            raise ValueError("Package ablation_metadata must be a JSON object.")
+        if meta_entry.get("schema_version") != ABLATION_METADATA_SCHEMA:
+            raise ValueError("Unsupported ablation_metadata schema_version.")
+        completion_path = _resolve_relative_path(
+            root, meta_entry.get("completion"), "ablation_metadata.completion"
+        )
+        audit_path = _resolve_relative_path(
+            root, meta_entry.get("audit"), "ablation_metadata.audit"
+        )
+        quality_path = _resolve_relative_path(
+            root,
+            meta_entry.get("quality_metadata"),
+            "ablation_metadata.quality_metadata",
+        )
+        clusters_path = _resolve_relative_path(
+            root,
+            meta_entry.get("training_clusters"),
+            "ablation_metadata.training_clusters",
+        )
+        expected_stage_id = meta_entry.get("stage_id")
+    else:
+        meta_root = root / "ablation_metadata"
+        completion_path = meta_root / "complete.json"
+        if not completion_path.is_file():
+            if require_clusters:
+                raise FileNotFoundError(
+                    f"Ablation metadata completion marker is missing: {completion_path}"
+                )
+            return None, None
+        audit_path = meta_root / "audit.json"
+        stage_path = meta_root / "stage.json"
+        quality_path = meta_root / "quality_metadata.parquet"
+        clusters_path = meta_root / "training_clusters.parquet"
+        if not stage_path.is_file():
+            raise FileNotFoundError(
+                f"Ablation metadata stage file is missing: {stage_path}"
+            )
+        expected_stage_id = json.loads(stage_path.read_text()).get("id")
+
+    for required_path, label in (
+        (completion_path, "ablation metadata completion"),
+        (audit_path, "ablation metadata audit"),
+        (quality_path, "quality metadata Parquet"),
+        (clusters_path, "training clusters Parquet"),
+    ):
+        if not required_path.is_file():
+            raise FileNotFoundError(f"Missing {label} file: {required_path}")
+
+    completion = json.loads(completion_path.read_text())
+    audit = json.loads(audit_path.read_text())
+    stage_ids = completion.get("stage_ids")
+    expected_clusters = completion.get("training_clusters")
+    if (
+        completion.get("schema_version") != ABLATION_METADATA_SCHEMA
+        or audit.get("schema_version") != ABLATION_METADATA_SCHEMA
+        or not isinstance(expected_stage_id, str)
+        or not expected_stage_id
+        or completion.get("stage_id") != expected_stage_id
+        or not isinstance(stage_ids, dict)
+        or stage_ids.get("backbones") != marker.get("backbone_stage_id")
+        or stage_ids.get("split") != marker.get("split_stage_id")
+        or stage_ids.get("index") != index_stage.get("id")
+        or completion.get("records") != marker.get("proteins")
+        or completion.get("training_records") != split_counts["train"]
+        or type(expected_clusters) is not int
+        or expected_clusters < 1
+    ):
+        raise ValueError(
+            "Ablation metadata completion markers do not match the validated backbone pool."
+        )
+    audit_counts = audit.get("counts")
+    if (
+        not isinstance(audit_counts, dict)
+        or audit_counts.get("indexed_records") != marker.get("proteins")
+        or audit_counts.get("training_records") != split_counts["train"]
+        or audit_counts.get("training_clusters") != expected_clusters
+    ):
+        raise ValueError(
+            "Ablation metadata audit counts do not match the validated backbone pool."
+        )
+
+    total_records = int(marker["proteins"])
+    train_count = int(split_counts["train"])
+    all_ids_list: list[str] = []
+    all_splits_list: list[str] = []
+    all_lengths = np.empty(total_records, dtype=np.int32)
+    train_ids_list: list[str] = []
+    for offset, (record_id, split_name, length) in enumerate(
+        index.execute("SELECT id, split, length FROM proteins ORDER BY rowid")
+    ):
+        all_ids_list.append(record_id)
+        all_splits_list.append(split_name)
+        all_lengths[offset] = int(length)
+        if split_name == "train":
+            train_ids_list.append(record_id)
+    if len(all_ids_list) != total_records or len(train_ids_list) != train_count:
+        raise ValueError("Backbone index records differ from completion counts.")
+
+    all_ids = pa.array(all_ids_list, type=pa.string())
+    del all_ids_list
+    quality = pq.read_table(quality_path)
+    if set(QUALITY_METADATA_COLUMNS) - set(quality.column_names):
+        raise ValueError(
+            f"quality_metadata.parquet is missing required columns: {quality_path}"
+        )
+    if quality.num_rows != total_records:
+        raise ValueError(
+            "quality_metadata.parquet row count differs from the validated index."
+        )
+    quality_id_col = quality.column("id").cast(pa.string())
+    if quality_id_col.null_count:
+        raise ValueError("quality_metadata.parquet contains null record IDs.")
+    quality_positions_arrow = pc.index_in(quality_id_col, value_set=all_ids)
+    if quality_positions_arrow.null_count:
+        raise ValueError(
+            "quality_metadata.parquet contains record IDs absent from the validated index."
+        )
+    quality_positions = quality_positions_arrow.to_numpy(zero_copy_only=False)
+    if not np.all(np.bincount(quality_positions, minlength=total_records) == 1):
+        raise ValueError(
+            "quality_metadata.parquet must contain each indexed record ID exactly once."
+        )
+
+    quality_splits = quality.column("split").cast(pa.string())
+    if quality_splits.null_count:
+        raise ValueError("quality_metadata.parquet contains null splits.")
+    expected_splits = pc.take(
+        pa.array(all_splits_list, type=pa.string()), quality_positions_arrow
+    )
+    if not pc.all(pc.equal(quality_splits, expected_splits)).as_py():
+        raise ValueError(
+            "quality_metadata.parquet split assignments differ from the validated index."
+        )
+    del all_splits_list, expected_splits
+
+    quality_lengths_col = quality.column("length")
+    if quality_lengths_col.null_count:
+        raise ValueError("quality_metadata.parquet contains null lengths.")
+    quality_lengths = quality_lengths_col.to_numpy(zero_copy_only=False)
+    if not np.array_equal(quality_lengths, all_lengths[quality_positions]):
+        raise ValueError(
+            "quality_metadata.parquet lengths differ from the validated index."
+        )
+    del all_lengths, quality_lengths, quality_positions, quality_positions_arrow
+
+    for score_name in ("ptm", "mean_plddt"):
+        score_col = quality.column(score_name)
+        if score_col.null_count:
+            raise ValueError(
+                f"quality_metadata.parquet contains null {score_name} values."
+            )
+        values = score_col.to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        if not np.all(np.isfinite(values)) or np.any((values < 0.0) | (values > 1.0)):
+            raise ValueError(
+                f"quality_metadata.parquet {score_name} values must be finite and in [0, 1]."
+            )
+    del quality, all_ids
+
+    train_ids = pa.array(train_ids_list, type=pa.string())
+    del train_ids_list
+    cluster_table = pq.read_table(clusters_path)
+    if set(TRAINING_CLUSTER_COLUMNS) - set(cluster_table.column_names):
+        raise ValueError(
+            f"training_clusters.parquet is missing required columns: {clusters_path}"
+        )
+    if cluster_table.num_rows != train_count:
+        raise ValueError(
+            "training_clusters.parquet row count differs from the training split."
+        )
+    cluster_record_ids = cluster_table.column("id").cast(pa.string())
+    cluster_labels = cluster_table.column("cluster_id").cast(pa.string())
+    if cluster_record_ids.null_count or cluster_labels.null_count:
+        raise ValueError("training_clusters.parquet contains null IDs or cluster IDs.")
+    if pc.any(pc.equal(pc.utf8_length(cluster_labels), 0)).as_py():
+        raise ValueError("training_clusters.parquet contains empty cluster IDs.")
+
+    train_positions_arrow = pc.index_in(cluster_record_ids, value_set=train_ids)
+    if train_positions_arrow.null_count:
+        raise ValueError(
+            "training_clusters.parquet contains IDs outside the eligible training split."
+        )
+    train_positions = train_positions_arrow.to_numpy(zero_copy_only=False)
+    if not np.all(np.bincount(train_positions, minlength=train_count) == 1):
+        raise ValueError(
+            "training_clusters.parquet must contain each training record ID exactly once."
+        )
+    del train_ids, train_positions_arrow, cluster_record_ids
+
+    encoded = pc.dictionary_encode(cluster_labels).combine_chunks()
+    unique_clusters = encoded.dictionary
+    num_clusters = len(unique_clusters)
+    if num_clusters != expected_clusters:
+        raise ValueError(
+            "training_clusters.parquet unique cluster count differs from completion metadata."
+        )
+    sort_order = pc.sort_indices(unique_clusters)
+    sorted_cluster_ids = tuple(pc.take(unique_clusters, sort_order).to_pylist())
+    inverse_order = np.empty(num_clusters, dtype=np.int32)
+    inverse_order[sort_order.to_numpy(zero_copy_only=False)] = np.arange(
+        num_clusters, dtype=np.int32
+    )
+    raw_codes = encoded.indices.to_numpy(zero_copy_only=False)
+    record_cluster_codes = np.empty(train_count, dtype=np.int32)
+    record_cluster_codes[train_positions] = inverse_order[raw_codes]
+    del cluster_table, cluster_labels, encoded, unique_clusters, sort_order, raw_codes, train_positions
+
+    # Stable argsort keeps members within each cluster in canonical train_rowids order.
+    members = np.argsort(record_cluster_codes, kind="stable").astype(
+        np.int32, copy=False
+    )
+    counts = np.bincount(record_cluster_codes, minlength=num_clusters)
+    offsets = np.empty(num_clusters + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+
+    clusters = TrainingClusters(
+        cluster_ids=sorted_cluster_ids,
+        record_cluster_codes=record_cluster_codes,
+        offsets=offsets,
+        members=members,
+    )
+    cluster_settings = audit.get("cluster_settings")
+    provenance = {
+        "stage_id": expected_stage_id,
+        "schema_version": ABLATION_METADATA_SCHEMA,
+        "records": total_records,
+        "training_records": train_count,
+        "training_clusters": num_clusters,
+        "quality_metadata": str(quality_path),
+        "training_clusters_file": str(clusters_path),
+        "audit": str(audit_path),
+        "cluster_settings": (
+            {
+                key: cluster_settings[key]
+                for key in (
+                    "identity",
+                    "coverage",
+                    "coverage_mode",
+                    "cluster_mode",
+                    "sequence_identity_mode",
+                    "sensitivity",
+                )
+                if key in cluster_settings
+            }
+            if isinstance(cluster_settings, dict)
+            else None
+        ),
+    }
+    return clusters, provenance
+
+
+def load_backbone_pool(
+    path: str | Path, *, require_clusters: bool = False
+) -> BackbonePool:
     """Open a validated standalone package or preparation work directory."""
     candidate = Path(path).expanduser()
     if candidate.name in {"backbones.sqlite", "dataset.json"}:
@@ -225,6 +545,7 @@ def load_backbone_pool(path: str | Path) -> BackbonePool:
     root = candidate.resolve(strict=True)
     manifest_path = root / "dataset.json"
     packaged = manifest_path.is_file()
+    manifest: dict[str, Any] | None = None
     if packaged:
         manifest = json.loads(manifest_path.read_text())
         if (
@@ -241,10 +562,7 @@ def load_backbone_pool(path: str | Path) -> BackbonePool:
             raise ValueError("Unsupported packaged backbone dataset format.")
 
         def package_path(key: str) -> Path:
-            relative = Path(manifest[key])
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError(f"Package {key} must be a relative path.")
-            return root / relative
+            return _resolve_relative_path(root, manifest.get(key), key)
 
         stages = json.loads(package_path("stage_audit").read_text())
         marker = stages["backbone_index"]["complete.json"]
@@ -405,6 +723,16 @@ def load_backbone_pool(path: str | Path) -> BackbonePool:
                 "SELECT MAX(length) FROM proteins WHERE split IN ('train','validation')"
             ).fetchone()[0]
         )
+        clusters, ablation_metadata = _load_ablation_metadata(
+            root,
+            index,
+            packaged=packaged,
+            manifest=manifest,
+            marker=marker,
+            index_stage=index_stage,
+            split_counts=split_counts,
+            require_clusters=require_clusters,
+        )
         return BackbonePool(
             root,
             index,
@@ -417,6 +745,8 @@ def load_backbone_pool(path: str | Path) -> BackbonePool:
             shard_root=shard_root,
             manifest_path=manifest_path,
             verify_mtime=not packaged,
+            clusters=clusters,
+            ablation_metadata=ablation_metadata,
         )
     except Exception:
         for _, _, parquet in parquet_cache.values():

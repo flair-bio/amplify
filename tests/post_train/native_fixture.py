@@ -182,7 +182,22 @@ def train():
     assert run_record["results"]["validation"]["mlm"] > 0
     assert run_record["checkpoint"]["path"] == str(output / "amplify")
     assert json.loads((output / "run.json").read_text()) == run_record
-    assert {path.name for path in output.iterdir()} == {"amplify", "run.json", "metrics.jsonl"}
+    assert {path.name for path in output.iterdir()} == {
+        "amplify",
+        "run.json",
+        "metrics.jsonl",
+        "sampled_records.jsonl",
+    }
+    trace_rows = [
+        json.loads(line)
+        for line in (output / "sampled_records.jsonl").read_text().splitlines()
+    ]
+    assert [row["step"] for row in trace_rows] == list(
+        range(1, run_record["results"]["training"]["steps"] + 1)
+    )
+    assert sum(len(row["record_ids"]) for row in trace_rows) == 64
+    assert run_record["results"]["training"]["unique_sampled_proteins"] == 64
+    assert run_record["provenance"]["seeds"] == {"training": 123, "sampling": 123}
     metric_rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
     training_rows = [row for row in metric_rows if row["event"] == "train"]
     assert len(training_rows) == run_record["results"]["training"]["steps"]

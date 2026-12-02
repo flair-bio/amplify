@@ -10,7 +10,10 @@ import torch
 from tqdm.auto import tqdm
 
 from modules.post_train.src.config import MLMConfig, TrainingConfig
-from modules.post_train.src.dataset.backbone_pool import BackboneRecord
+from modules.post_train.src.dataset.backbone_pool import (
+    BackboneRecord,
+    TrainingClusters,
+)
 from modules.post_train.src.dataset.collator import Batch, collate_records
 from modules.post_train.src.dataset.manifest import Record
 from modules.post_train.src.model.alignment import AlignmentModel, forward
@@ -36,6 +39,29 @@ def sample_training_indices(
     if record_count < batch_size:
         raise ValueError("A training batch cannot exceed the unique record count.")
     return generator.sample(range(record_count), batch_size)
+
+
+def sample_cluster_balanced_indices(
+    clusters: TrainingClusters,
+    batch_size: int,
+    generator: random.Random,
+) -> list[int]:
+    cluster_count = clusters.cluster_count
+    if cluster_count < batch_size:
+        raise ValueError(
+            "A training batch cannot exceed the number of eligible training clusters."
+        )
+    chosen_clusters = generator.sample(range(cluster_count), batch_size)
+    offsets = clusters.offsets
+    members = clusters.members
+    return [
+        int(
+            members[
+                generator.randrange(int(offsets[cluster]), int(offsets[cluster + 1]))
+            ]
+        )
+        for cluster in chosen_clusters
+    ]
 
 
 def capture_rng(device: torch.device) -> tuple[Any, ...]:
