@@ -182,7 +182,16 @@ def train():
     assert run_record["results"]["validation"]["mlm"] > 0
     assert run_record["checkpoint"]["path"] == str(output / "amplify")
     assert json.loads((output / "run.json").read_text()) == run_record
-    assert {path.name for path in output.iterdir()} == {"amplify", "run.json"}
+    assert {path.name for path in output.iterdir()} == {"amplify", "run.json", "metrics.jsonl"}
+    metric_rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+    training_rows = [row for row in metric_rows if row["event"] == "train"]
+    assert len(training_rows) == run_record["results"]["training"]["steps"]
+    assert metric_rows[0]["event"] == "validation" and metric_rows[0]["step"] == 0
+    assert metric_rows[-1]["validation"] == run_record["results"]["validation"]
+    assert training_rows[-1]["processed_residues"] == run_record["results"]["training"]["residues"]
+    assert training_rows[-1]["sampled_proteins"] == 64
+    assert training_rows[-1]["step_seconds"] > 0
+    assert "gpu_peak_allocated_bytes" not in training_rows[-1]
     expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
     assert (output / "amplify" / expected_source).is_file()
     assert not (output / "amplify/unrelated.py").exists()

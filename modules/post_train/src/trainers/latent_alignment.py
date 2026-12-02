@@ -10,6 +10,7 @@ import torch
 from tqdm.auto import tqdm
 
 from modules.post_train.src.config import MLMConfig, TrainingConfig
+from modules.post_train.src.dataset.backbone_pool import BackboneRecord
 from modules.post_train.src.dataset.collator import Batch, collate_records
 from modules.post_train.src.dataset.manifest import Record
 from modules.post_train.src.model.alignment import AlignmentModel, forward
@@ -27,6 +28,16 @@ def seed_everything(seed: int) -> None:
     torch.backends.cudnn.benchmark = False
 
 
+def sample_training_indices(
+    record_count: int,
+    batch_size: int,
+    generator: random.Random,
+) -> list[int]:
+    if record_count < batch_size:
+        raise ValueError("A training batch cannot exceed the unique record count.")
+    return generator.sample(range(record_count), batch_size)
+
+
 def capture_rng(device: torch.device) -> tuple[Any, ...]:
     return (
         random.getstate(),
@@ -42,6 +53,13 @@ def restore_rng(state: tuple[Any, ...], device: torch.device) -> None:
     torch.set_rng_state(state[2])
     if state[3] is not None:
         torch.cuda.set_rng_state(state[3], device)
+
+
+def _batch_on_device(batch: Batch, device: torch.device) -> Batch:
+    return {
+        key: value.to(device, non_blocking=value.device.type == "cpu")
+        for key, value in batch.items()
+    }
 
 
 def cached_backward(
@@ -66,12 +84,13 @@ def cached_backward(
     masked_count = sum(int((batch["mlm_labels"] != -100).sum()) for batch in batches)
     with torch.no_grad():
         for batch in batches:
+            device_batch = _batch_on_device(batch, device)
             states.append(capture_rng(device))
-            output = forward(model, batch)
+            output = forward(model, device_batch)
             sequence_parts.append(output["sequence"].detach())
             structure_parts.append(output["structure"].detach())
             sizes.append(len(output["sequence"]))
-            del output
+            del output, device_batch
     after_cache = capture_rng(device)
     sequence, structure = torch.cat(sequence_parts), torch.cat(structure_parts)
     if sequence.dtype in (torch.float16, torch.bfloat16):
@@ -103,7 +122,8 @@ def cached_backward(
     try:
         for state, batch, size in zip(states, batches, sizes, strict=True):
             restore_rng(state, device)
-            output = forward(model, batch)
+            device_batch = _batch_on_device(batch, device)
+            output = forward(model, device_batch)
             if verify_replay:
                 for key, expected in (("sequence", sequence), ("structure", structure)):
                     torch.testing.assert_close(
@@ -120,13 +140,13 @@ def cached_backward(
                 output["structure"].to(structure_gradient.dtype)
                 * structure_gradient[offset : offset + size]
             ).sum()
-            mlm = mlm_sum(output["mlm_logits"], batch["mlm_labels"]) / max(
+            mlm = mlm_sum(output["mlm_logits"], device_batch["mlm_labels"]) / max(
                 1, masked_count
             )
             (surrogate + mlm_weight * mlm).backward()
             mlm_value += float(mlm.detach())
             offset += size
-            del output, surrogate, mlm
+            del output, device_batch, surrogate, mlm
     finally:
         restore_rng(after_cache, device)
     return {
@@ -186,7 +206,7 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
 @torch.no_grad()
 def validation_mlm(
     model: AlignmentModel,
-    records: list[Record],
+    records: list[Record | BackboneRecord],
     seed: int,
     device: torch.device,
     *,
@@ -212,6 +232,7 @@ def validation_mlm(
                 device,
                 vocabulary=vocabulary,
                 mlm=mlm,
+                include_structure_targets=False,
             )
             with torch.autocast(
                 device_type=device.type,

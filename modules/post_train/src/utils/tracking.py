@@ -1,16 +1,56 @@
-"""Optional Weights & Biases run lifecycle and metric logging."""
+"""Local training metrics and optional Weights & Biases reporting."""
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import IO, Any, Self, cast
 
 import torch
 
 from modules.post_train.src.config import PostTrainingConfig
 from modules.post_train.src.trainers.latent_alignment import capture_rng, restore_rng
+
+
+class LocalMetrics:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._stream: IO[str] | None = None
+        self._started = time.perf_counter()
+
+    def __enter__(self) -> Self:
+        self._stream = self.path.open("x", encoding="utf-8")
+        self._started = time.perf_counter()
+        return self
+
+    def log(self, event: str, row: dict[str, Any]) -> None:
+        if self._stream is None:
+            raise RuntimeError("Local metrics must be opened before logging.")
+        payload = {
+            **row,
+            "event": event,
+            "elapsed_seconds": time.perf_counter() - self._started,
+        }
+        line = json.dumps(payload, allow_nan=False)
+        self._stream.write(line + "\n")
+        self._stream.flush()
+
+    def __exit__(self, *_: object) -> None:
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+
+
+def gpu_memory_metrics(device: torch.device) -> dict[str, int]:
+    if device.type != "cuda":
+        return {}
+    return {
+        "gpu_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        "gpu_peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
+    }
 
 
 def wandb_metrics(row: dict[str, Any]) -> dict[str, float | int]:

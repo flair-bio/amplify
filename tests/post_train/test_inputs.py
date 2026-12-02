@@ -56,6 +56,7 @@ def test_yaml_accepts_nondefault_pool_and_recipe():
             "alignment.loss_weight=0.2", "alignment.initial_temperature=0.2",
             "mlm.loss_weight=0.25",
             "training.batch_size=24", "training.microbatch_size=3", "training.device=cpu",
+            "training.max_steps=5",
             "training.betas=[0.8,0.9]", "training.gradient_clip=0.3",
             "seed=123",
         ],
@@ -65,6 +66,7 @@ def test_yaml_accepts_nondefault_pool_and_recipe():
     assert config.training.device == "cpu"
     assert config.seed == 123
     assert config.mlm.loss_weight == 0.25
+    assert config.training.max_steps == 5
 
 
 def test_residue_mapping_and_corruption(prepared_factory, vocabulary):

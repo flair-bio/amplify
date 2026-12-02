@@ -5,8 +5,11 @@ student:
   # Enable only after reviewing checkpoint-owned Python.
   trust_remote_code: false
 dataset:
+  kind: precomputed_embeddings
   path: /absolute/path/to/prepared
 output_dir: /absolute/path/to/new-output
+teacher:
+  checkpoint: /network/scratch/o/oseaj/amplify/post_train_data/checkpoints/miae-l
 alignment:
   projection_dim: 512
   pool_proteins: 256
@@ -28,6 +31,7 @@ training:
   gradient_clip: 1.0
   validation_interval: 25
   anchor_chunk_size: 1024
+  max_steps: null
 wandb:
   enabled: false
   project: flair-post-train

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 class DatasetConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    kind: Literal["precomputed_embeddings", "backbone_pool"] = "precomputed_embeddings"
     path: str = Field(..., min_length=1)
     revision: str | None = Field(None, min_length=1)
     manifest_file: str = "dataset.json"
@@ -22,6 +23,8 @@ class DatasetConfig(BaseModel):
             raise ValueError(
                 "dataset.path must be a local directory or Hub dataset ID."
             )
+        if self.kind == "backbone_pool" and self.revision is not None:
+            raise ValueError("dataset.revision is only supported for Hub datasets.")
         path = Path(self.manifest_file)
         if path.is_absolute() or ".." in path.parts or path.suffix != ".json":
             raise ValueError(
@@ -36,6 +39,14 @@ class StudentConfig(BaseModel):
     checkpoint: Path
     # Checkpoint-owned Python must be explicitly trusted; never fetch model code.
     trust_remote_code: bool = False
+
+
+class StructuralTeacherConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint: Path = Path(
+        "/network/scratch/o/oseaj/amplify/post_train_data/checkpoints/miae-l"
+    )
 
 
 class WandbConfig(BaseModel):
@@ -91,6 +102,7 @@ class TrainingConfig(BaseModel):
     gradient_clip: float = Field(1.0, gt=0, allow_inf_nan=False)
     validation_interval: int = Field(25, gt=0)
     anchor_chunk_size: int = Field(256, gt=0)
+    max_steps: int | None = Field(None, gt=0)
 
     @model_validator(mode="after")
     def validate_device(self) -> TrainingConfig:
@@ -107,6 +119,7 @@ class PostTrainingConfig(BaseModel):
     student: StudentConfig
     dataset: DatasetConfig
     output_dir: Path
+    teacher: StructuralTeacherConfig = Field(default_factory=StructuralTeacherConfig)
     alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
     mlm: MLMConfig = Field(default_factory=MLMConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)

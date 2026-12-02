@@ -1,8 +1,9 @@
 # Post-training with latent alignment
 
 Teach AMPLIFY to capture structural information **from protein sequences alone**.
-Training pairs sequences with precomputed per-residue structure embeddings,
-updates the pretrained sequence model, and exports a reusable AMPLIFY checkpoint.
+Training pairs sequences with precomputed per-residue structure embeddings or
+computes frozen MiAE-L targets on demand from N/CA/C coordinates, updates the
+pretrained sequence model, and exports a reusable AMPLIFY checkpoint.
 The exported model needs neither structures nor structure embeddings at inference.
 
 The method is called **`latent_alignment`** throughout the configuration and
@@ -10,8 +11,8 @@ method-specific code. It aligns continuous embedding vectors, not protein
 coordinates. Structural alignment describes the broader goal; `latent_alignment`
 identifies the method implemented here.
 
-This module handles post-training, not structure acquisition, embedding
-extraction or benchmark-specific fine-tuning. Downstream evaluation remains in
+This module handles post-training, not structure acquisition or
+benchmark-specific fine-tuning. Downstream evaluation remains in
 [`modules/evaluate`](../evaluate).
 
 ## Quick start
@@ -37,6 +38,32 @@ The runner uses the first visible CUDA GPU, respecting scheduler allocations and
 `CUDA_VISIBLE_DEVICES`. It fails if no GPU is visible rather than silently using
 CPU. Explicit overrides are available: `training.device=cuda:0`, or
 `training.device=cpu` for small checks.
+
+To compute targets from the validated backbone pool instead of precomputed
+embeddings, set:
+
+```bash
+dataset.kind=backbone_pool \
+dataset.path=/network/scratch/o/oseaj/amplify/post_train_data/upload_data/atlas_backbones \
+teacher.checkpoint=/network/scratch/o/oseaj/amplify/post_train_data/checkpoints/miae-l \
+training.max_steps=100
+```
+
+For a packaged backbone pool, `dataset.path` accepts the package directory,
+`dataset.json`, or `backbones.sqlite`. The loader uses the manifest's relative
+index, shard, and split-audit paths, and checks the completion records in the
+stage audit. It does not consult the original work-directory path. The current
+package is a symlink view; dereference its links when making a portable copy.
+Packaged shards are checked by indexed size and sampled record contents, not
+modification time, so copied packages remain usable.
+
+The original work-directory layout is also supported and still requires
+`backbone_index/complete.json`. Both layouts preserve the fixed validation split
+and ignore excluded records.
+Training trusts the packaged split assignments without runtime sequence
+deduplication or train/validation overlap scanning. `teacher.checkpoint` points to the local
+Hugging Face MiAE-L checkpoint. The MiAE encoder implementation is vendored
+locally; this mode does not import `amplify-downstream-data-prep`.
 
 ### Use a pre-downloaded Hugging Face dataset
 
@@ -83,7 +110,8 @@ Each optimizer update combines two objectives:
    selected; of those, 80% become MASK, 10% become a uniformly sampled vocabulary
    token, and 10% remain unchanged.
 2. **Latent alignment:** match each clean-sequence residue representation to its
-   corresponding frozen structure embedding. Separate trainable linear
+   corresponding frozen structure target, loaded from embeddings or computed
+   from coordinates by the frozen MiAE-L encoder. Separate trainable linear
    projections map both representations into a shared, L2-normalized space.
    Symmetric InfoNCE pulls matching pairs together and contrasts them against
    every other residue in the same protein pool, including same-protein residues.
@@ -96,11 +124,14 @@ loss = mlm.loss_weight * MLM loss
 The default MLM and alignment weights are `1.0` and `0.5`, respectively.
 Sequence features are captured just before the encoder's final normalization.
 The entire native sequence model, including its MLM decoder, is updated
-alongside the new projections and temperature. Structure embeddings remain
-fixed; **no teacher encoder is loaded**.
+alongside the new projections and temperature. Structure targets remain fixed.
+The MiAE-L encoder is loaded once only in `backbone_pool` mode.
 
-Training makes **one pass** over the training split, then exports the final
-checkpoint. The update count is `number_of_training_proteins / training.batch_size`.
+Precomputed-embedding training makes **one pass** over its training split by
+default; the backbone-pool mode also makes one reproducibly shuffled pass by
+default. Set `training.max_steps` for a bounded seeded experiment; batches are
+unique internally, while a record may recur across updates. Both modes export
+the final checkpoint.
 There is no early stopping, checkpoint selection, learning-rate schedule or
 optimizer resume.
 
@@ -124,10 +155,14 @@ The supplied YAML uses:
 | `training.encoder_lr` | `3e-6` | Learning rate for the pretrained encoder and MLM decoder |
 | `training.head_lr` | `1e-3` | Learning rate for projections and temperature |
 | `training.validation_interval` | 25 | Optimizer updates between diagnostic validations |
+| `training.max_steps` | `null` | Optional update limit for seeded batch sampling |
+| `dataset.kind` | `precomputed_embeddings` | Use existing targets or the validated backbone pool |
 
-The training count must be divisible by the optimizer batch size. The batch size
-must be a multiple of the pool size, and the microbatch size must divide the pool
-size. Proteins are never silently dropped or repeated.
+Precomputed-embedding training without a step limit requires the training count
+to divide evenly by the batch size. The batch size must be a multiple of the
+pool size, and the microbatch size must divide the pool size. In backbone-pool
+mode, a full pass uses complete batches; any final incomplete batch is reported
+in `run.json`.
 
 **Microbatch size and anchor chunk size control different memory costs.**
 Microbatches limit model-forward memory; anchor chunks limit similarity-matrix
@@ -150,7 +185,24 @@ training randomness and diagnostic validation masking.
 The terminal shows startup milestones, a progress bar with update count, elapsed
 time, ETA, training losses and the latest validation MLM loss, and a protein
 counter during validation. Final training and validation metrics are saved in
-`run.json`; per-update curves are sent to W&B when enabled.
+`run.json`. Every run also writes `metrics.jsonl` locally, regardless of W&B settings.
+Each JSON line has an `event` (`train` or `validation`), `step`, and elapsed
+wall-clock seconds since reporting began. Entries are flushed immediately;
+completed updates remain recorded even if subsequent validation fails.
+
+Training entries include losses, gradient norm before clipping, learning rates,
+per-update aligned/masked residue counts, cumulative sampled proteins and processed
+residues (including repetitions), and proteins/residues per second.
+`teacher_collation_seconds` includes sampling, data loading, and target generation;
+`student_backward_seconds` includes gradient caching/replay, clipping, and the
+optimizer update. `step_seconds` and throughput exclude validation and reporting.
+Validation entries contain the diagnostic metrics and `validation_seconds`.
+
+CUDA entries include `gpu_peak_allocated_bytes` and `gpu_peak_reserved_bytes`.
+These are cumulative PyTorch allocator peaks since reporting began, including
+validation and resident models, not per-update peaks or total device usage.
+The final peaks are also saved in `run.json`; CPU runs omit CUDA memory fields.
+Per-update curves are additionally sent to W&B when enabled.
 
 Validation runs **before training, every `training.validation_interval` updates,
 and after the final update**. It evaluates every validation protein, with fixed

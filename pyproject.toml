@@ -72,10 +72,13 @@ pretrain = [
     "wandb>=0.25.0",
 ]
 
-# Prepared per-residue Parquet targets; no structure-extraction dependencies.
+# Precomputed targets and on-demand MiAE structural encoding.
 post_train = [
+    "cloudpathlib>=0.21.1",
+    "einops>=0.8.1",
     "pyarrow>=22.0.0",
     "wandb>=0.25.0",
+    "zstd>=1.5.7",
 ]
 
 # Specific to Evaluation

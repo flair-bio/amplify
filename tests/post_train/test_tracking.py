@@ -1,3 +1,4 @@
+import json
 import random
 import sys
 from types import SimpleNamespace
@@ -8,12 +9,33 @@ import pytest
 import torch
 
 from modules.post_train.src.config import PostTrainingConfig, WandbConfig
+from modules.post_train.src.trainers.latent_alignment import capture_rng
 from modules.post_train.src.utils.tracking import (
+    LocalMetrics,
     log_wandb,
     wandb_metrics,
     wandb_run,
 )
-from modules.post_train.src.trainers.latent_alignment import capture_rng
+
+
+def test_local_metrics_flush_and_preserve_rows_on_failure(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    with (
+        pytest.raises(RuntimeError, match="training failed"),
+        LocalMetrics(path) as metrics,
+    ):
+        metrics.log("validation", {"step": 0, "validation": {"mlm": 2.0}})
+        metrics.log("train", {"step": 1, "total": 1.5, "processed_residues": 64})
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [row["event"] for row in rows] == ["validation", "train"]
+        assert rows[1]["processed_residues"] == 64
+        assert rows[1]["elapsed_seconds"] >= rows[0]["elapsed_seconds"] >= 0
+        with pytest.raises(ValueError):
+            metrics.log("train", {"step": 2, "total": float("nan")})
+        raise RuntimeError("training failed")
+    assert len(path.read_text().splitlines()) == 2
+    with pytest.raises(FileExistsError), LocalMetrics(path):
+        pass
 
 
 @pytest.fixture
@@ -106,7 +128,9 @@ def test_wandb_run_is_finished_as_failed(reporting_config, tmp_path, monkeypatch
         ),
     )
     reporting_config.wandb.enabled = True
-    with pytest.raises(RuntimeError, match="training failed"):
-        with wandb_run(reporting_config, tmp_path, {}, torch.device("cpu")):
-            raise RuntimeError("training failed")
+    with (
+        pytest.raises(RuntimeError, match="training failed"),
+        wandb_run(reporting_config, tmp_path, {}, torch.device("cpu")),
+    ):
+        raise RuntimeError("training failed")
     tracker.finish.assert_called_once_with(exit_code=1)
