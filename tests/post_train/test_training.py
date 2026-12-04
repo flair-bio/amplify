@@ -9,8 +9,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from modules.post_train.src.config import AlignmentConfig, MLMConfig, TrainingConfig
+from modules.post_train.src.config import AlignmentConfig, LoRAConfig, MLMConfig, TrainingConfig
 from modules.post_train.src.model.alignment import AlignmentModel, forward
+from modules.post_train.src.model.lora import add_lora, merged_state_dict
 from modules.post_train.src.trainers.latent_alignment import (
     cached_backward, gradient_norms, make_optimizer, validate,
 )
@@ -200,6 +201,27 @@ def test_adapter_uses_pre_norm_and_removes_hook_on_error():
     with pytest.raises(RuntimeError, match="clean failed"):
         model(batch)
     assert not model.student.amplify.norm._forward_pre_hooks
+
+
+def test_lora_starts_from_student_trains_only_adapters_and_merges():
+    student = TinyStudent().eval()
+    batch = toy_batch(4)
+    expected = student(batch["input_ids"], batch["attention_mask"]).logits
+    original = set(student.state_dict())
+    assert add_lora(student, LoRAConfig(target_modules=["dense"], rank=2)) == 1
+    torch.testing.assert_close(student(batch["input_ids"], batch["attention_mask"]).logits, expected)
+    trainable = {name for name, p in student.named_parameters() if p.requires_grad}
+    assert trainable == {
+        "amplify.dense.parametrizations.weight.0.lora_a",
+        "amplify.dense.parametrizations.weight.0.lora_b",
+    }
+    with torch.no_grad():
+        student.amplify.dense.parametrizations.weight[0].lora_b.fill_(0.1)
+    merged = merged_state_dict(student)
+    assert set(merged) == original
+    torch.testing.assert_close(merged["amplify.dense.weight"], student.amplify.dense.weight)
+    with pytest.raises(ValueError, match="matched no linear layers"):
+        add_lora(TinyStudent(), LoRAConfig(target_modules=["missing"]))
 
 
 @pytest.mark.parametrize("mask_probability", [0.15, 1.0])

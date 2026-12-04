@@ -105,6 +105,7 @@ def train():
     from unittest.mock import Mock
 
     from modules.post_train.src.config import PostTrainingConfig
+    from modules.post_train.src.model.lora import merged_state_dict
     from modules.post_train.src.runners import latent_alignment
 
     load = latent_alignment.load_student
@@ -122,20 +123,24 @@ def train():
         student = load(*args, **kwargs)
         before["encoder"] = next(student.amplify.parameters()).detach().clone()
         before["decoder"] = next(student.lm_head.parameters()).detach().clone()
+        before["qkv"] = student.amplify.layers[0].attention.qkv_proj.weight.detach().clone()
         if sys.argv[3] == "single":
             sys.modules["wandb"] = sdk
         return student
 
     def observed_export(model, checkpoint, output):
-        assert not torch.equal(before["encoder"], next(model.student.amplify.parameters()))
-        # Latent-only runs never touch the MLM decoder.
+        lora = config.lora.enabled
+        assert not torch.equal(before["qkv"], model.student.amplify.layers[0].attention.qkv_proj.weight)
+        # LoRA freezes the embeddings and the decoder; latent-only runs never touch the decoder.
+        assert torch.equal(before["encoder"], next(model.student.amplify.parameters())) == lora
         assert torch.equal(before["decoder"], next(model.student.lm_head.parameters())) == (
-            config.mlm.loss_weight == 0
+            config.mlm.loss_weight == 0 or lora
         )
         model.student.eval()
         with torch.no_grad():
             logits = model.student(input_ids=probe, attention_mask=attention).logits
-        torch.save({"state": model.student.state_dict(), "logits": logits}, root / "expected.pt")
+        state = merged_state_dict(model.student)
+        torch.save({"state": state, "logits": logits}, root / "expected.pt")
         return export(model, checkpoint, output)
 
     latent_alignment.load_student = observed_load
@@ -149,6 +154,7 @@ def train():
         "alignment": {"pool_proteins": 32},
         # Latent-only: exercises the skipped masked forward through the runner.
         "mlm": {"loss_weight": 0.0},
+        "lora": {"enabled": True, "rank": 2},
         # max_steps stops mid-way through epoch 2 (2 updates per epoch).
         "training": {"device": "cpu", "batch_size": 32, "microbatch_size": 16, "max_steps": 3},
     })
@@ -170,6 +176,7 @@ def train():
                 "betas": (0.8, 0.9), "weight_decay": 0.02, "gradient_clip": 0.5,
                 "validation_interval": 1,
             },
+            "lora": {"enabled": False},
             "wandb": {"enabled": True},
         })
     run_record = latent_alignment.run(config)

@@ -23,6 +23,7 @@ from modules.post_train.src.model.alignment import (
     export_student,
     load_student,
 )
+from modules.post_train.src.model.lora import add_lora
 from modules.post_train.src.model.tokenization import load_vocabulary
 from modules.post_train.src.trainers.latent_alignment import (
     cached_backward,
@@ -113,6 +114,14 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         required_positions=max(len(row.sequence) for row in train + validation) + 2,
         vocabulary=vocabulary,
     )
+    if config.lora.enabled:
+        adapted = add_lora(student, config.lora)
+        logger.info(
+            "LoRA (rank %d) on %d linear layers; %d trainable student parameters",
+            config.lora.rank,
+            adapted,
+            sum(p.numel() for p in student.parameters() if p.requires_grad),
+        )
     model = AlignmentModel(
         student,
         alignment,

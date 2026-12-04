@@ -14,6 +14,7 @@ from torch.nn import functional as F
 
 from modules.post_train.src.config import AlignmentConfig
 from modules.post_train.src.dataset.collator import Batch
+from modules.post_train.src.model.lora import merged_state_dict
 from modules.post_train.src.model.tokenization import Vocabulary
 
 TOKENIZER_ASSETS = ("tokenizer.json", "tokenizer_config.json")
@@ -204,7 +205,11 @@ def forward(
 
 def export_student(model: AlignmentModel, checkpoint: Path, output: Path) -> Path:
     destination = output / "amplify"
-    model.student.save_pretrained(destination, safe_serialization=True)
+    model.student.save_pretrained(
+        destination,
+        state_dict=merged_state_dict(model.student),
+        safe_serialization=True,
+    )
     for name in native_assets(checkpoint):
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(checkpoint / name, destination / name)

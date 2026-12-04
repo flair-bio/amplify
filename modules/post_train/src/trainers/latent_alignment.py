@@ -157,7 +157,14 @@ def cached_backward(
 def make_optimizer(model: AlignmentModel, options: TrainingConfig) -> torch.optim.AdamW:
     return torch.optim.AdamW(
         [
-            {"params": model.student.parameters(), "lr": options.encoder_lr},
+            {
+                "params": [
+                    parameter
+                    for parameter in model.student.parameters()
+                    if parameter.requires_grad
+                ],
+                "lr": options.encoder_lr,
+            },
             {
                 "params": [
                     parameter
