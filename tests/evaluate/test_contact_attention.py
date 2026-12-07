@@ -99,6 +99,23 @@ def test_attention_extraction_returns_all_layer_head_features(esm2_tokenizer):
     assert torch.isfinite(features).all()
 
 
+def test_attention_extraction_does_not_retain_full_maps_on_repeat_calls(
+    esm2_tokenizer,
+):
+    model = ContactAttentionModel(small_trunk())
+    chain = contact_chain("test-0", "test")
+    pairs = candidate_pairs(chain.units[0], chain.alignment)
+    returned = []
+    model.trunk.register_forward_hook(
+        lambda _module, _inputs, output: returned.append(output.attentions)
+    )
+
+    for _ in range(2):
+        model.extract(chain, esm2_tokenizer, (pairs.i, pairs.j))
+
+    assert all(a.numel() == 0 for attentions in returned for a in attentions)
+
+
 def test_attention_extraction_handles_amplify_logits(esm2_tokenizer):
     model = ContactAttentionModel(small_amplify_trunk())
     chain = contact_chain("test-0", "test")

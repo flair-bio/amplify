@@ -154,8 +154,10 @@ def _extract_attention_features(
         result[attention_index] = features.new_empty((0,))
         return tuple(result)
 
+    # Prepend so transformers' persistent output-capture hooks only see the
+    # placeholder; otherwise every layer's full map stays on device.
     handles = [
-        module.register_forward_hook(reduce_attention)
+        module.register_forward_hook(reduce_attention, prepend=True)
         for module in _attention_modules(layers)
     ]
     try:
