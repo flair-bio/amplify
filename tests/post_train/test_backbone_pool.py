@@ -536,3 +536,56 @@ def test_packaged_pool_loads_ablation_metadata_sidecars(tmp_path):
         assert pool.clusters.cluster_count == 2
         assert pool.ablation_metadata is not None
         assert pool.ablation_metadata["stage_id"] == "meta-stage-1"
+
+
+def test_quality_filters_restrict_train_and_recompute_clusters(tmp_path):
+    write_pool(tmp_path)
+    # Scores from _write_ablation_metadata:
+    # z-duplicate: ptm=0.69, plddt=0.83 (clu_a)
+    # a-duplicate: ptm=0.68, plddt=0.84 (clu_a)
+    # b-unique:    ptm=0.77, plddt=0.88 (clu_b)
+    # v-fixed:     ptm=0.81, plddt=0.90 (validation - must remain untouched)
+    # x-excluded:  ptm=0.72, plddt=0.85 (excluded - must remain excluded)
+    _write_ablation_metadata(tmp_path)
+
+    # Filter keeps z-duplicate (ptm=0.69) and b-unique (ptm=0.77), drops a-duplicate (0.68).
+    with load_backbone_pool(tmp_path, require_clusters=True, min_ptm=0.69) as pool:
+        assert pool.train_count == 2
+        assert [row.id for row in pool.records(pool.train_rowids)] == [
+            "z-duplicate",
+            "b-unique",
+        ]
+        assert len(pool.validation) == 1
+        assert pool.clusters is not None
+        assert pool.clusters.cluster_ids == ("clu_a", "clu_b")
+        assert pool.clusters.cluster_ids_for_indices([0, 1]) == ["clu_a", "clu_b"]
+        # Both clusters now have size 1 after dropping a-duplicate.
+        assert pool.clusters.offsets.tolist() == [0, 1, 2]
+        assert pool.ablation_metadata is not None
+        qf = pool.ablation_metadata["quality_filter"]
+        assert qf["min_ptm"] == 0.69
+        assert qf["min_mean_plddt"] is None
+        assert qf["singleton_clusters"] == 2
+        assert qf["max_cluster_size"] == 1
+
+    # Stricter filter drops all of clu_a, leaving only b-unique in clu_b.
+    with load_backbone_pool(
+        tmp_path, require_clusters=True, min_ptm=0.75, min_mean_plddt=0.85
+    ) as pool:
+        assert pool.train_count == 1
+        assert [row.id for row in pool.records(pool.train_rowids)] == ["b-unique"]
+        assert len(pool.validation) == 1
+        assert pool.clusters is not None
+        assert pool.clusters.cluster_ids == ("clu_b",)
+        assert pool.clusters.cluster_count == 1
+        assert sample_cluster_balanced_indices(pool.clusters, 1, random.Random(0)) == [0]
+
+    # Filter eliminating all training records fails clearly.
+    with pytest.raises(ValueError, match="zero eligible training records"):
+        load_backbone_pool(tmp_path, min_ptm=0.95)
+
+    # Filtering without ablation_metadata fails clearly.
+    missing = tmp_path / "no_meta"
+    write_pool(missing)
+    with pytest.raises(FileNotFoundError, match="Ablation metadata"):
+        load_backbone_pool(missing, min_ptm=0.70)

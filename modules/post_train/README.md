@@ -158,6 +158,8 @@ The supplied YAML uses:
 | `training.max_steps` | `null` | Optional update limit for seeded batch sampling |
 | `training.sampling_policy` | `uniform_record` | `uniform_record` or `cluster_balanced` (requires `backbone_pool`, `max_steps`, and cluster sidecars) |
 | `sampling_seed` | `null` | Optional seed for training batch sampling (defaults to `seed`) |
+| `dataset.min_ptm` | `null` | Optional minimum training pTM in `[0, 1]` (`backbone_pool` only; recomputes eligible clusters) |
+| `dataset.min_mean_plddt` | `null` | Optional minimum training mean pLDDT in `[0, 1]` (`backbone_pool` only; recomputes eligible clusters) |
 | `dataset.kind` | `precomputed_embeddings` | Use existing targets or the validated backbone pool |
 
 Precomputed-embedding training without a step limit requires the training count

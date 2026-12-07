@@ -270,17 +270,21 @@ def _load_ablation_metadata(
     index_stage: dict[str, Any],
     split_counts: dict[str, int],
     require_clusters: bool,
-) -> tuple[TrainingClusters | None, dict[str, Any] | None]:
+    min_ptm: float | None = None,
+    min_mean_plddt: float | None = None,
+) -> tuple[TrainingClusters | None, dict[str, Any] | None, np.ndarray | None]:
+    has_filters = min_ptm is not None or min_mean_plddt is not None
+    require_metadata = require_clusters or has_filters
     if packaged:
         assert manifest is not None
         meta_entry = manifest.get("ablation_metadata")
         if meta_entry is None:
-            if require_clusters:
+            if require_metadata:
                 raise FileNotFoundError(
                     "Packaged backbone pool is missing ablation_metadata required "
-                    "for cluster-balanced sampling."
+                    "for cluster-balanced sampling or quality filtering."
                 )
-            return None, None
+            return None, None, None
         if not isinstance(meta_entry, dict):
             raise ValueError("Package ablation_metadata must be a JSON object.")
         if meta_entry.get("schema_version") != ABLATION_METADATA_SCHEMA:
@@ -306,11 +310,11 @@ def _load_ablation_metadata(
         meta_root = root / "ablation_metadata"
         completion_path = meta_root / "complete.json"
         if not completion_path.is_file():
-            if require_clusters:
+            if require_metadata:
                 raise FileNotFoundError(
                     f"Ablation metadata completion marker is missing: {completion_path}"
                 )
-            return None, None
+            return None, None, None
         audit_path = meta_root / "audit.json"
         stage_path = meta_root / "stage.json"
         quality_path = meta_root / "quality_metadata.parquet"
@@ -368,7 +372,10 @@ def _load_ablation_metadata(
     all_ids_list: list[str] = []
     all_splits_list: list[str] = []
     all_lengths = np.empty(total_records, dtype=np.int32)
+    all_to_train = np.full(total_records, -1, dtype=np.int32)
     train_ids_list: list[str] = []
+    train_lengths = np.empty(train_count, dtype=np.int32)
+    train_cursor = 0
     for offset, (record_id, split_name, length) in enumerate(
         index.execute("SELECT id, split, length FROM proteins ORDER BY rowid")
     ):
@@ -376,7 +383,11 @@ def _load_ablation_metadata(
         all_splits_list.append(split_name)
         all_lengths[offset] = int(length)
         if split_name == "train":
+            if train_cursor < train_count:
+                all_to_train[offset] = train_cursor
+                train_lengths[train_cursor] = int(length)
             train_ids_list.append(record_id)
+            train_cursor += 1
     if len(all_ids_list) != total_records or len(train_ids_list) != train_count:
         raise ValueError("Backbone index records differ from completion counts.")
 
@@ -425,8 +436,14 @@ def _load_ablation_metadata(
         raise ValueError(
             "quality_metadata.parquet lengths differ from the validated index."
         )
-    del all_lengths, quality_lengths, quality_positions, quality_positions_arrow
+    del all_lengths, quality_lengths, quality_positions_arrow
 
+    quality_train_positions = all_to_train[quality_positions]
+    quality_is_train = quality_train_positions >= 0
+    eligible_train_positions = quality_train_positions[quality_is_train]
+    del all_to_train, quality_positions, quality_train_positions
+
+    train_scores: dict[str, np.ndarray] = {}
     for score_name in ("ptm", "mean_plddt"):
         score_col = quality.column(score_name)
         if score_col.null_count:
@@ -438,7 +455,27 @@ def _load_ablation_metadata(
             raise ValueError(
                 f"quality_metadata.parquet {score_name} values must be finite and in [0, 1]."
             )
-    del quality, all_ids
+        if has_filters:
+            aligned = np.empty(train_count, dtype=np.float64)
+            aligned[eligible_train_positions] = values[quality_is_train]
+            train_scores[score_name] = aligned
+    del quality, all_ids, quality_is_train, eligible_train_positions
+
+    eligible_mask: np.ndarray | None = None
+    if has_filters:
+        eligible_mask = np.ones(train_count, dtype=bool)
+        if min_ptm is not None:
+            eligible_mask &= train_scores["ptm"] >= min_ptm
+        if min_mean_plddt is not None:
+            eligible_mask &= train_scores["mean_plddt"] >= min_mean_plddt
+        eligible_count = int(eligible_mask.sum())
+        if eligible_count == 0:
+            raise ValueError(
+                "Quality filters leave zero eligible training records."
+            )
+    else:
+        eligible_count = train_count
+    del train_scores
 
     train_ids = pa.array(train_ids_list, type=pa.string())
     del train_ids_list
@@ -488,17 +525,36 @@ def _load_ablation_metadata(
     record_cluster_codes[train_positions] = inverse_order[raw_codes]
     del cluster_table, cluster_labels, encoded, unique_clusters, sort_order, raw_codes, train_positions
 
+    if eligible_mask is not None:
+        # Recompute cluster membership and sizes over the surviving eligible records.
+        filtered_codes = record_cluster_codes[eligible_mask]
+        surviving = np.flatnonzero(
+            np.bincount(filtered_codes, minlength=num_clusters) > 0
+        )
+        effective_cluster_ids = tuple(
+            sorted_cluster_ids[int(index)] for index in surviving
+        )
+        remap = np.full(num_clusters, -1, dtype=np.int32)
+        remap[surviving] = np.arange(len(surviving), dtype=np.int32)
+        record_cluster_codes = remap[filtered_codes]
+        effective_num_clusters = len(effective_cluster_ids)
+        effective_lengths = train_lengths[eligible_mask]
+    else:
+        effective_cluster_ids = sorted_cluster_ids
+        effective_num_clusters = num_clusters
+        effective_lengths = train_lengths
+
     # Stable argsort keeps members within each cluster in canonical train_rowids order.
     members = np.argsort(record_cluster_codes, kind="stable").astype(
         np.int32, copy=False
     )
-    counts = np.bincount(record_cluster_codes, minlength=num_clusters)
-    offsets = np.empty(num_clusters + 1, dtype=np.int64)
+    counts = np.bincount(record_cluster_codes, minlength=effective_num_clusters)
+    offsets = np.empty(effective_num_clusters + 1, dtype=np.int64)
     offsets[0] = 0
     np.cumsum(counts, out=offsets[1:])
 
     clusters = TrainingClusters(
-        cluster_ids=sorted_cluster_ids,
+        cluster_ids=effective_cluster_ids,
         record_cluster_codes=record_cluster_codes,
         offsets=offsets,
         members=members,
@@ -510,9 +566,21 @@ def _load_ablation_metadata(
         "records": total_records,
         "training_records": train_count,
         "training_clusters": num_clusters,
+        "eligible_training_records": eligible_count,
+        "eligible_training_clusters": effective_num_clusters,
         "quality_metadata": str(quality_path),
         "training_clusters_file": str(clusters_path),
         "audit": str(audit_path),
+        "quality_filter": {
+            "min_ptm": min_ptm,
+            "min_mean_plddt": min_mean_plddt,
+            "retained_record_fraction": eligible_count / train_count,
+            "retained_cluster_fraction": effective_num_clusters / num_clusters,
+            "mean_length": float(effective_lengths.mean()),
+            "mean_cluster_size": float(eligible_count / effective_num_clusters),
+            "singleton_clusters": int(np.sum(counts == 1)),
+            "max_cluster_size": int(counts.max()),
+        },
         "cluster_settings": (
             {
                 key: cluster_settings[key]
@@ -530,11 +598,15 @@ def _load_ablation_metadata(
             else None
         ),
     }
-    return clusters, provenance
+    return clusters, provenance, eligible_mask
 
 
 def load_backbone_pool(
-    path: str | Path, *, require_clusters: bool = False
+    path: str | Path,
+    *,
+    require_clusters: bool = False,
+    min_ptm: float | None = None,
+    min_mean_plddt: float | None = None,
 ) -> BackbonePool:
     """Open a validated standalone package or preparation work directory."""
     candidate = Path(path).expanduser()
@@ -723,7 +795,7 @@ def load_backbone_pool(
                 "SELECT MAX(length) FROM proteins WHERE split IN ('train','validation')"
             ).fetchone()[0]
         )
-        clusters, ablation_metadata = _load_ablation_metadata(
+        clusters, ablation_metadata, eligible_mask = _load_ablation_metadata(
             root,
             index,
             packaged=packaged,
@@ -732,7 +804,12 @@ def load_backbone_pool(
             index_stage=index_stage,
             split_counts=split_counts,
             require_clusters=require_clusters,
+            min_ptm=min_ptm,
+            min_mean_plddt=min_mean_plddt,
         )
+        if eligible_mask is not None:
+            rowids = rowids[eligible_mask]
+            count = int(len(rowids))
         return BackbonePool(
             root,
             index,

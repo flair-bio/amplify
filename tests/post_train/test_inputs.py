@@ -105,6 +105,44 @@ def test_sampling_policy_and_sampling_seed_validation():
         )
 
 
+def test_quality_filter_config_validation():
+    config = PostTrainingConfig(
+        student={"checkpoint": "/unused/student"},
+        dataset={
+            "kind": "backbone_pool",
+            "path": "/unused/data",
+            "min_ptm": 0.80,
+            "min_mean_plddt": 0.85,
+        },
+        output_dir="/unused/output",
+    )
+    assert config.dataset.has_quality_filters
+    assert config.dataset.min_ptm == 0.80
+    assert config.dataset.min_mean_plddt == 0.85
+
+    with pytest.raises(ValidationError, match="backbone_pool"):
+        PostTrainingConfig(
+            student={"checkpoint": "/unused/student"},
+            dataset={
+                "kind": "precomputed_embeddings",
+                "path": "/unused/data",
+                "min_ptm": 0.80,
+            },
+            output_dir="/unused/output",
+        )
+
+    with pytest.raises(ValidationError):
+        PostTrainingConfig(
+            student={"checkpoint": "/unused/student"},
+            dataset={
+                "kind": "backbone_pool",
+                "path": "/unused/data",
+                "min_mean_plddt": 1.2,
+            },
+            output_dir="/unused/output",
+        )
+
+
 def test_residue_mapping_and_corruption(prepared_factory, vocabulary):
     manifest, _, arrays = prepared_factory(dimension=1024)
     prepared = load_manifest(manifest)

@@ -16,6 +16,12 @@ class DatasetConfig(BaseModel):
     path: str = Field(..., min_length=1)
     revision: str | None = Field(None, min_length=1)
     manifest_file: str = "dataset.json"
+    min_ptm: float | None = Field(None, ge=0.0, le=1.0, allow_inf_nan=False)
+    min_mean_plddt: float | None = Field(None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+    @property
+    def has_quality_filters(self) -> bool:
+        return self.min_ptm is not None or self.min_mean_plddt is not None
 
     @model_validator(mode="after")
     def validate_source(self) -> DatasetConfig:
@@ -25,6 +31,11 @@ class DatasetConfig(BaseModel):
             )
         if self.kind == "backbone_pool" and self.revision is not None:
             raise ValueError("dataset.revision is only supported for Hub datasets.")
+        if self.has_quality_filters and self.kind != "backbone_pool":
+            raise ValueError(
+                "dataset.min_ptm and dataset.min_mean_plddt are only supported "
+                "for dataset.kind='backbone_pool'."
+            )
         path = Path(self.manifest_file)
         if path.is_absolute() or ".." in path.parts or path.suffix != ".json":
             raise ValueError(

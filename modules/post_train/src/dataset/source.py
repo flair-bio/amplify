@@ -100,7 +100,12 @@ def load_data_source(
     config: DatasetConfig, *, require_clusters: bool = False
 ) -> DataSource:
     if config.kind == "backbone_pool":
-        pool = load_backbone_pool(config.path, require_clusters=require_clusters)
+        pool = load_backbone_pool(
+            config.path,
+            require_clusters=require_clusters,
+            min_ptm=config.min_ptm,
+            min_mean_plddt=config.min_mean_plddt,
+        )
         return DataSource(
             kind=config.kind,
             train=pool.train_rowids,

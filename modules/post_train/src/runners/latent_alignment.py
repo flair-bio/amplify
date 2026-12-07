@@ -100,10 +100,23 @@ def _run(
     residues = source.residues
     dataset_root = source.root
     if source.kind == "backbone_pool":
+        filter_parts = []
+        if config.dataset.min_ptm is not None:
+            filter_parts.append(f"min_ptm={config.dataset.min_ptm}")
+        if config.dataset.min_mean_plddt is not None:
+            filter_parts.append(f"min_mean_plddt={config.dataset.min_mean_plddt}")
+        cluster_note = (
+            f", {source.training_clusters.cluster_count} eligible clusters"
+            if source.training_clusters is not None
+            else ""
+        )
+        filter_note = f" ({', '.join(filter_parts)})" if filter_parts else ""
         logger.info(
-            "Backbone pool ready: %d training proteins, %d fixed validation proteins",
+            "Backbone pool ready: %d eligible training proteins%s, %d fixed validation proteins%s",
             train_count,
+            cluster_note,
             len(validation),
+            filter_note,
         )
     else:
         logger.info(
