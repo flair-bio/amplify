@@ -9,7 +9,7 @@ dataset:
   path: /absolute/path/to/prepared
 output_dir: /absolute/path/to/new-output
 teacher:
-  checkpoint: /network/scratch/o/oseaj/amplify/post_train_data/checkpoints/miae-l
+  checkpoint: null  # required for dataset.kind=backbone_pool
 alignment:
   loss: infonce  # infonce | siglip
   projection_dim: 512
@@ -40,7 +40,7 @@ training:
   gradient_clip: 1.0
   validation_interval: 25
   anchor_chunk_size: 1024
-  max_steps: null
+  shuffle_buffer_size: 1024  # backbone streaming only
 wandb:
   enabled: false
   project: flair-post-train

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
 from tqdm.auto import tqdm
 
 from modules.post_train.src.config import MLMConfig, TrainingConfig
-from modules.post_train.src.dataset.backbone_pool import (
-    BackboneRecord,
-    TrainingClusters,
+from modules.post_train.src.dataset.backbone_pool import BackboneRecord
+from modules.post_train.src.dataset.collator import (
+    Batch,
+    StructuralEncoder,
+    collate_records,
 )
-from modules.post_train.src.dataset.collator import Batch, collate_records
 from modules.post_train.src.dataset.manifest import Record
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.model.tokenization import Vocabulary
@@ -81,13 +83,12 @@ def cached_backward(
     masked_count = sum(int((batch["mlm_labels"] != -100).sum()) for batch in batches)
     with torch.no_grad():
         for batch in batches:
-            device_batch = _batch_on_device(batch, device)
             states.append(capture_rng(device))
             output = forward(model, batch, mlm=False)
             sequence_parts.append(output["sequence"].detach())
             structure_parts.append(output["structure"].detach())
             sizes.append(len(output["sequence"]))
-            del output, device_batch
+            del output
     after_cache = capture_rng(device)
     sequence, structure = torch.cat(sequence_parts), torch.cat(structure_parts)
     if sequence.dtype in (torch.float16, torch.bfloat16):
@@ -214,7 +215,7 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
 @torch.no_grad()
 def validate(
     model: AlignmentModel,
-    records: list[Record | BackboneRecord],
+    records: Sequence[Record | BackboneRecord],
     seed: int,
     device: torch.device,
     *,
@@ -223,6 +224,7 @@ def validate(
     pool_proteins: int = 256,
     microbatch_size: int = 32,
     anchor_chunk_size: int = 1024,
+    structural_encoder: StructuralEncoder | None = None,
 ) -> dict[str, Any]:
     """Fixed-mask MLM, latent loss and seq->struct top-1 over deterministic pools."""
     if min(pool_proteins, microbatch_size, anchor_chunk_size) < 1:
@@ -250,7 +252,12 @@ def validate(
                 for micro in range(0, len(pool), microbatch_size):
                     rows = pool[micro : micro + microbatch_size]
                     batch = collate_records(
-                        rows, generator, device, vocabulary=vocabulary, mlm=mlm
+                        rows,
+                        generator,
+                        device,
+                        vocabulary=vocabulary,
+                        mlm=mlm,
+                        structural_encoder=structural_encoder,
                     )
                     output = forward(model, batch)
                     for index, row in enumerate(rows):

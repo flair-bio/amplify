@@ -6,6 +6,8 @@ import json
 import logging
 import math
 import time
+from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -14,16 +16,14 @@ from tqdm.auto import tqdm
 
 from modules.post_train.src.config import PostTrainingConfig
 from modules.post_train.src.dataset.collator import collate_records
-from modules.post_train.src.dataset.manifest import (
-    load_dataset,
-    load_embeddings,
-)
+from modules.post_train.src.dataset.source import DataSource, load_data_source
 from modules.post_train.src.model.alignment import (
     AlignmentModel,
     export_student,
     load_student,
 )
 from modules.post_train.src.model.lora import add_lora
+from modules.post_train.src.model.miae import MiAEEncoder
 from modules.post_train.src.model.tokenization import load_vocabulary
 from modules.post_train.src.trainers.latent_alignment import (
     cached_backward,
@@ -33,9 +33,6 @@ from modules.post_train.src.trainers.latent_alignment import (
 )
 from modules.post_train.src.utils.seed import seed_everything
 from modules.post_train.src.utils.tracking import (
-    LocalMetrics,
-    RecordTrace,
-    gpu_memory_metrics,
     log_wandb,
     wandb_metrics,
     wandb_run,
@@ -59,36 +56,32 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     output = config.output_dir.expanduser().resolve()
     if output.exists():
         raise FileExistsError(f"Choose a fresh output directory: {output}")
-    requested_device = config.training.device
-    device = torch.device(
-        "cuda:0" if requested_device in {"auto", "cuda"} else requested_device
-    )
+    device = resolve_device(config.training.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError(
             "No CUDA GPU is available. Run on a GPU allocation or explicitly "
             "set training.device=cpu for bounded checks."
         )
     run_path = output / "run.json"
-    require_clusters = config.training.sampling_policy == "cluster_balanced"
-    with load_data_source(config.dataset, require_clusters=require_clusters) as source:
+    source = load_data_source(config.dataset)
+    try:
+        return _run(config, source, device, output)
+    except BaseException as error:
         try:
-            return _run(config, source, device, output)
-        except BaseException as error:
-            try:
-                run_record = json.loads(run_path.read_text())
-                if run_record.get("status") == "running":
-                    run_record["status"] = "failed"
-                    run_record["failure"] = {
-                        "type": type(error).__name__,
-                        "message": str(error)[:1000],
-                    }
-                    run_path.write_text(
-                        json.dumps(run_record, indent=2, allow_nan=False) + "\n"
-                    )
-            except Exception:
-                if run_path.exists():
-                    logger.exception("Could not update failed run status.")
-            raise
+            run_record = json.loads(run_path.read_text())
+            if run_record.get("status") == "running":
+                run_record["status"] = "failed"
+                run_record["failure"] = {
+                    "type": type(error).__name__,
+                    "message": str(error)[:1000],
+                }
+                run_path.write_text(
+                    json.dumps(run_record, indent=2, allow_nan=False) + "\n"
+                )
+        except Exception:
+            if run_path.exists():
+                logger.exception("Could not update failed run status.")
+        raise
 
 
 def _run(
@@ -105,23 +98,14 @@ def _run(
             raise ValueError("CUDA training requires native BF16 support.")
     logger.info("Using device: %s", device)
     logger.info("Loading dataset: %s", config.dataset.path)
-    prepared = load_dataset(config.dataset)
-    train, validation = prepared.train, prepared.validation
-    # Full checks run once here; batches then read only the feature columns.
-    for row in tqdm(
-        train + validation,
-        desc="Checking embedding files",
-        unit="protein",
-        dynamic_ncols=True,
-    ):
-        load_embeddings(row)
+    validation = source.validation
+    train_count = source.train_count
     logger.info(
-        "Dataset ready: %d training proteins, %d validation proteins, %d embedding features",
-        len(train),
+        "Dataset ready: %d training proteins, %d validation proteins",
+        train_count,
         len(validation),
-        prepared.embedding_spec.dimension,
     )
-    steps_per_epoch, dropped = divmod(len(train), options.batch_size)
+    steps_per_epoch, dropped = divmod(train_count, options.batch_size)
     if not steps_per_epoch:
         raise ValueError("training.batch_size exceeds the number of training proteins.")
     if dropped:
@@ -129,32 +113,15 @@ def _run(
             "Dropping %d of %d training proteins per epoch (reshuffled each epoch) "
             "to keep full batches.",
             dropped,
-            len(train),
+            train_count,
         )
-    if train_count < options.batch_size:
-        raise ValueError("The training split must contain at least one full batch.")
-    if options.sampling_policy == "cluster_balanced":
-        if source.training_clusters is None:
-            raise ValueError(
-                "cluster_balanced sampling requires validated training cluster metadata."
-            )
-        if source.training_clusters.cluster_count < options.batch_size:
-            raise ValueError(
-                "A training batch cannot exceed the number of eligible training clusters."
-            )
-    if config.training.max_steps is None:
-        steps = train_count // options.batch_size
-        if steps < 1:
-            raise ValueError("The training split is smaller than one optimizer batch.")
-        omitted_records = train_count - steps * options.batch_size
-    else:
-        steps = config.training.max_steps
-        omitted_records = 0
     checkpoint = config.student.checkpoint.expanduser().resolve(strict=True)
-    input_roots = [checkpoint, dataset_root]
+    input_roots = [checkpoint]
+    if source.root is not None:
+        input_roots.append(source.root)
     teacher_checkpoint = (
         config.teacher.checkpoint.expanduser().resolve(strict=True)
-        if source.kind == "backbone_pool"
+        if source.pool is not None and config.teacher.checkpoint is not None
         else None
     )
     if teacher_checkpoint is not None:
@@ -172,13 +139,13 @@ def _run(
     logger.info("Loading student checkpoint: %s", checkpoint)
     vocabulary = load_vocabulary(
         checkpoint,
-        residues=residues,
+        residues=source.residues,
     )
     student = load_student(
         checkpoint,
         device,
         trust_remote_code=config.student.trust_remote_code,
-        required_positions=required_positions,
+        required_positions=source.required_positions,
         vocabulary=vocabulary,
     )
     if config.lora.enabled:
@@ -189,6 +156,16 @@ def _run(
             adapted,
             sum(p.numel() for p in student.parameters() if p.requires_grad),
         )
+    structural_encoder = (
+        MiAEEncoder(teacher_checkpoint, device)
+        if teacher_checkpoint is not None
+        else None
+    )
+    if structural_encoder is not None:
+        teacher_dim = structural_encoder.embedding_dim
+    else:
+        assert source.prepared is not None
+        teacher_dim = source.prepared.embedding_spec.dimension
     model = AlignmentModel(
         student,
         alignment,
@@ -211,16 +188,19 @@ def _run(
     if teacher_checkpoint is not None:
         resolved["teacher"]["checkpoint"] = str(teacher_checkpoint)
     provenance = {
-        "manifest": str(source.manifest_path),
         "hub_revision": source.hub_revision,
         "dataset_metadata": source.metadata,
         "student_checkpoint": str(checkpoint),
-        "sampling_policy": options.sampling_policy,
+        "sampling": "buffered_shuffle"
+        if source.pool is not None
+        else "uniform_shuffle",
         "seeds": {
             "training": config.seed,
             "sampling": sampling_seed,
         },
     }
+    if source.prepared is not None:
+        provenance["manifest"] = str(source.prepared.manifest)
     if teacher_checkpoint is not None:
         provenance["structural_teacher"] = {"checkpoint": str(teacher_checkpoint)}
     run_record: dict[str, Any] = {
@@ -231,7 +211,7 @@ def _run(
     }
     run_path = output / "run.json"
     run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")
-    shuffler = torch.Generator().manual_seed(config.seed)
+    shuffler = torch.Generator().manual_seed(sampling_seed)
     # max_steps overrides epochs; its last epoch may be partial.
     steps = options.max_steps or options.epochs * steps_per_epoch
     epochs = math.ceil(steps / steps_per_epoch)
@@ -243,10 +223,6 @@ def _run(
         options.batch_size,
         alignment.pool_proteins,
         options.microbatch_size,
-        options.sampling_policy,
-        config.seed,
-        sampling_seed,
-        f", max_steps={options.max_steps}" if options.max_steps is not None else "",
         output,
     )
 
@@ -261,22 +237,15 @@ def _run(
             pool_proteins=alignment.pool_proteins,
             microbatch_size=options.microbatch_size,
             anchor_chunk_size=options.anchor_chunk_size,
+            structural_encoder=structural_encoder,
         )
 
     final_training_metrics: dict[str, Any] = {}
     final_validation_metrics: dict[str, Any] = {}
-    processed_residues = 0
-    seen_record_ids: set[str] = set()
-    seen_cluster_ids: set[str] = set()
-    has_cluster_trace = False
     started = time.perf_counter()
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-        torch.cuda.reset_peak_memory_stats(device)
     model.train()
     with (
-        LocalMetrics(output / "metrics.jsonl") as local_metrics,
-        RecordTrace(output / "sampled_records.jsonl") as record_trace,
+        ExitStack() as streams,
         wandb_run(config, output, resolved, device),
         tqdm(
             total=steps,
@@ -294,14 +263,25 @@ def _run(
         }
         progress.set_description_str("Post-training")
         progress.set_postfix(latest_validation, refresh=False)
+        records = None
         for step in range(steps):
             begin = time.perf_counter()
             epoch, epoch_step = divmod(step, steps_per_epoch)
             if not epoch_step:
-                order = torch.randperm(len(train), generator=shuffler).tolist()
-            indices = order[
-                epoch_step * options.batch_size : (epoch_step + 1) * options.batch_size
-            ]
+                if records is not None:
+                    records.close()
+                records = source.training_records(
+                    (sampling_seed + epoch) % 2**32,
+                    options.shuffle_buffer_size,
+                    shuffler,
+                )
+                streams.callback(records.close)
+            assert records is not None
+            rows = list(islice(records, options.batch_size))
+            if len(rows) != options.batch_size:
+                raise ValueError(
+                    "Training stream ended before the expected epoch size."
+                )
             batches = [
                 collate_records(
                     rows[micro : micro + options.microbatch_size],
@@ -312,18 +292,11 @@ def _run(
                     vocabulary=vocabulary,
                     mlm=config.mlm,
                     structural_encoder=structural_encoder,
-                    embedding_storage_device=(
-                        "cpu" if structural_encoder is not None else device
-                    ),
                 )
                 for micro in range(0, options.batch_size, options.microbatch_size)
             ]
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            teacher_collation_seconds = time.perf_counter() - data_target_begin
             del rows
             optimizer.zero_grad(set_to_none=True)
-            student_backward_begin = time.perf_counter()
             metrics: dict[str, Any] = dict(
                 cached_backward(
                     model,
@@ -334,7 +307,6 @@ def _run(
                     verify_replay=step == 0,
                 )
             )
-            processed_residues += int(metrics["aligned_residues"])
             if step == 0 and config.wandb.enabled:
                 metrics["gradient_norms_before_clipping"] = gradient_norms(model)
             norm = torch.nn.utils.clip_grad_norm_(
@@ -353,9 +325,7 @@ def _run(
                 "epoch": epoch + 1,
                 **metrics,
                 "gradient_norm": float(norm),
-                "step_seconds": step_seconds,
-                "teacher_collation_seconds": teacher_collation_seconds,
-                "student_backward_seconds": student_backward_seconds,
+                "step_seconds": time.perf_counter() - begin,
                 "encoder_lr": options.encoder_lr,
                 "head_lr": options.head_lr,
                 "temperature": 1 / inverse_temperature,
@@ -375,7 +345,7 @@ def _run(
                     for key in ("mlm", "latent")
                 }
             log_wandb(wandb_metrics(row), step=row["step"], device=device)
-            postfix = {
+            postfix: dict[str, str] = {
                 key: f"{row[key]:.4f}"
                 for key in ("total", "mlm", "latent")
                 if key in row
@@ -422,9 +392,9 @@ def _run(
             "training": {
                 "steps": steps,
                 "epochs": epochs,
-                "proteins": len(train),
+                "proteins": train_count,
                 "dropped_proteins_per_epoch": dropped,
-                "residues": sum(len(row.sequence) for row in train),
+                "residues": source.train_residues,
                 "metrics": final_training_metrics,
             },
             "validation": final_validation_metrics,
@@ -434,7 +404,6 @@ def _run(
             "gpu_name": (
                 torch.cuda.get_device_name(device) if device.type == "cuda" else None
             ),
-            **gpu_memory_metrics(device),
         }
         run_record["status"] = "completed"
         run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")

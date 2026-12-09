@@ -29,8 +29,6 @@ class DatasetConfig(BaseModel):
             raise ValueError(
                 "dataset.path must be a local directory or Hub dataset ID."
             )
-        if self.kind == "backbone_pool" and self.revision is not None:
-            raise ValueError("dataset.revision is only supported for Hub datasets.")
         if self.has_quality_filters and self.kind != "backbone_pool":
             raise ValueError(
                 "dataset.min_ptm and dataset.min_mean_plddt are only supported "
@@ -55,9 +53,7 @@ class StudentConfig(BaseModel):
 class StructuralTeacherConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    checkpoint: Path = Path(
-        "/network/scratch/o/oseaj/amplify/post_train_data/checkpoints/miae-l"
-    )
+    checkpoint: Path | None = None
 
 
 class WandbConfig(BaseModel):
@@ -122,6 +118,7 @@ class TrainingConfig(BaseModel):
     device: str = "auto"
     epochs: int = Field(1, gt=0)
     max_steps: int | None = Field(None, gt=0)
+    shuffle_buffer_size: int = Field(1024, gt=0)
     batch_size: int = Field(256, gt=0)
     microbatch_size: int = Field(32, gt=0)
     encoder_lr: float = Field(3e-6, gt=0, allow_inf_nan=False)
@@ -167,14 +164,6 @@ class PostTrainingConfig(BaseModel):
                 "training.batch_size must be a multiple of alignment.pool_proteins; "
                 "training.microbatch_size must divide alignment.pool_proteins."
             )
-        if self.training.sampling_policy == "cluster_balanced":
-            if self.dataset.kind != "backbone_pool":
-                raise ValueError(
-                    "cluster_balanced sampling is only supported for "
-                    "dataset.kind='backbone_pool'."
-                )
-            if self.training.max_steps is None:
-                raise ValueError(
-                    "cluster_balanced sampling requires training.max_steps."
-                )
+        if self.dataset.kind == "backbone_pool" and self.teacher.checkpoint is None:
+            raise ValueError("teacher.checkpoint is required for backbone_pool.")
         return self

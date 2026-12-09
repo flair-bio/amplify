@@ -14,12 +14,22 @@ torch.set_num_threads(2)
 root = Path(sys.argv[2])
 checkpoint = root / "student"
 output = root / "output"
-vocab = BASE_VOCAB[1:] + BASE_VOCAB[:1] + ["<extra>"] if sys.argv[3] == "single" else BASE_VOCAB
+vocab = (
+    BASE_VOCAB[1:] + BASE_VOCAB[:1] + ["<extra>"]
+    if sys.argv[3] == "single"
+    else BASE_VOCAB
+)
 token_ids = {token: index for index, token in enumerate(vocab)}
 dimension = 7
-features = [f"latent_{i}" for i in range(dimension)] if sys.argv[3] == "single" else feature_columns(dimension)
+features = (
+    [f"latent_{i}" for i in range(dimension)]
+    if sys.argv[3] == "single"
+    else feature_columns(dimension)
+)
 length = 8 if sys.argv[3] == "single" else 64
-probe = torch.tensor([[token_ids[token] for token in ("<bos>", "A", "M", "L", "<eos>")]])
+probe = torch.tensor(
+    [[token_ids[token] for token in ("<bos>", "A", "M", "L", "<eos>")]]
+)
 attention = torch.ones_like(probe, dtype=torch.bool)
 
 
@@ -32,17 +42,29 @@ def build():
     from modules.pretrain.src.model.tokenizer import ProteinTokenizer, TokenizerConfig
 
     config = AMPLIFYConfig(
-        hidden_size=16, num_hidden_layers=1, num_attention_heads=2,
-        intermediate_size=32, max_position_embeddings=length + 2, nonlinear_mlm_head=True,
-        vocab_size=len(vocab), pad_token_id=token_ids["<pad>"],
-        bos_token_id=token_ids["<bos>"], eos_token_id=token_ids["<eos>"],
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=32,
+        max_position_embeddings=length + 2,
+        nonlinear_mlm_head=True,
+        vocab_size=len(vocab),
+        pad_token_id=token_ids["<pad>"],
+        bos_token_id=token_ids["<bos>"],
+        eos_token_id=token_ids["<eos>"],
     )
     config.auto_map = register_amplify_auto_classes()
     AMPLIFYForMaskedLM(config).save_pretrained(checkpoint)
-    tokenizer = ProteinTokenizer(TokenizerConfig(
-        vocab=vocab, pad_token="<pad>", mask_token="<mask>", bos_token="<bos>",
-        eos_token="<eos>", unk_token="<unk>",
-    ))
+    tokenizer = ProteinTokenizer(
+        TokenizerConfig(
+            vocab=vocab,
+            pad_token="<pad>",
+            mask_token="<mask>",
+            bos_token="<bos>",
+            eos_token="<eos>",
+            unk_token="<unk>",
+        )
+    )
     tokenizer.register_for_auto_class("AutoTokenizer")
     tokenizer.save_pretrained(checkpoint)
     if sys.argv[3] == "single":
@@ -61,43 +83,83 @@ def build():
         (checkpoint / "config.json").write_text(json.dumps(saved_config))
         for name in ("configuration_amplify.py", "fa4.py", "modeling_amplify.py"):
             (checkpoint / name).unlink()
-    (checkpoint / "unrelated.py").write_text("raise RuntimeError('Not a checkpoint dependency')\n")
+    (checkpoint / "unrelated.py").write_text(
+        "raise RuntimeError('Not a checkpoint dependency')\n"
+    )
     data = root / "data"
     data.mkdir()
     rows = []
     rng = np.random.default_rng(42)
     for i in range(65):
-        sequence = "A" * (length - 4) + "".join("ACDEFGHIKLMNPQRSTVWY"[(i // 20**j) % 20] for j in range(4))
+        sequence = "A" * (length - 4) + "".join(
+            "ACDEFGHIKLMNPQRSTVWY"[(i // 20**j) % 20] for j in range(4)
+        )
         path = data / f"{i}.parquet"
         row = {
-            "id": f"fixture-{i:03d}", "protein_id": str(i), "chain": "A", "source": "atlas",
-            "split": "train" if i < 64 else "validation", "sequence": sequence,
+            "id": f"fixture-{i:03d}",
+            "protein_id": str(i),
+            "chain": "A",
+            "source": "atlas",
+            "split": "train" if i < 64 else "validation",
+            "sequence": sequence,
             "residue_ids": [f"{j + 1}:" for j in range(length)],
             "embedding_file": path.name,
         }
         values = rng.standard_normal((length, dimension)).astype(np.float32)
-        table = pa.table({
-            "record_id": pa.array([row["id"]] * length),
-            **{name: pa.array([row.get(name)] * length, type=pa.string())
-               for name in ("protein_id", "chain", "source", "split", "cluster_id")},
-            "residue_index": pa.array(np.arange(length, dtype=np.int32)),
-            "residue_id": pa.array(row["residue_ids"]),
-            "amino_acid": pa.array(list(sequence)),
-            **{name: pa.array(values[:, j]) for j, name in enumerate(features)},
-        }).replace_schema_metadata({
-            b"embedding_format": b"residue-by-dimension-float32",
-            b"embedding_dimension": str(dimension).encode(),
-        })
+        table = pa.table(
+            {
+                "record_id": pa.array([row["id"]] * length),
+                **{
+                    name: pa.array([row.get(name)] * length, type=pa.string())
+                    for name in ("protein_id", "chain", "source", "split", "cluster_id")
+                },
+                "residue_index": pa.array(np.arange(length, dtype=np.int32)),
+                "residue_id": pa.array(row["residue_ids"]),
+                "amino_acid": pa.array(list(sequence)),
+                **{name: pa.array(values[:, j]) for j, name in enumerate(features)},
+            }
+        ).replace_schema_metadata(
+            {
+                b"embedding_format": b"residue-by-dimension-float32",
+                b"embedding_dimension": str(dimension).encode(),
+            }
+        )
         pq.write_table(table, path)
         rows.append(row)
-    (data / "dataset.json").write_text(json.dumps({
-        "metadata": {
-            "embedding_format": "parquet_per_protein_v1",
-            "embedding_schema": {"feature_columns": features},
-            "preparation_note": "producer provenance is preserved",
-        },
-        "records": rows,
-    }))
+    (data / "dataset.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "embedding_format": "parquet_per_protein_v1",
+                    "embedding_schema": {"feature_columns": features},
+                    "preparation_note": "producer provenance is preserved",
+                },
+                "records": rows,
+            }
+        )
+    )
+    if sys.argv[3] == "backbone":
+        shards = root / "backbones" / "shards"
+        shards.mkdir(parents=True)
+        (root / "teacher").mkdir()
+        for split in ("train", "validation"):
+            selected = [row for row in rows if row["split"] == split]
+            pq.write_table(
+                pa.table(
+                    {
+                        "id": [row["id"] for row in selected],
+                        "sequence": [row["sequence"] for row in selected],
+                        "length": [length] * len(selected),
+                        "coordinates": [
+                            (np.arange(length * 9, dtype="<f4") + index + 1).tobytes()
+                            for index, _ in enumerate(selected)
+                        ],
+                        "ptm": [0.9] * len(selected),
+                        "mean_plddt": [0.9] * len(selected),
+                    }
+                ),
+                shards / f"{split}-00000.parquet",
+            )
 
 
 def train():
@@ -123,19 +185,26 @@ def train():
         student = load(*args, **kwargs)
         before["encoder"] = next(student.amplify.parameters()).detach().clone()
         before["decoder"] = next(student.lm_head.parameters()).detach().clone()
-        before["qkv"] = student.amplify.layers[0].attention.qkv_proj.weight.detach().clone()
+        before["qkv"] = (
+            student.amplify.layers[0].attention.qkv_proj.weight.detach().clone()
+        )
         if sys.argv[3] == "single":
             sys.modules["wandb"] = sdk
         return student
 
     def observed_export(model, checkpoint, output):
         lora = config.lora.enabled
-        assert not torch.equal(before["qkv"], model.student.amplify.layers[0].attention.qkv_proj.weight)
-        # LoRA freezes the embeddings and the decoder; latent-only runs never touch the decoder.
-        assert torch.equal(before["encoder"], next(model.student.amplify.parameters())) == lora
-        assert torch.equal(before["decoder"], next(model.student.lm_head.parameters())) == (
-            config.mlm.loss_weight == 0 or lora
+        assert not torch.equal(
+            before["qkv"], model.student.amplify.layers[0].attention.qkv_proj.weight
         )
+        # LoRA freezes the embeddings and the decoder; latent-only runs never touch the decoder.
+        assert (
+            torch.equal(before["encoder"], next(model.student.amplify.parameters()))
+            == lora
+        )
+        assert torch.equal(
+            before["decoder"], next(model.student.lm_head.parameters())
+        ) == (config.mlm.loss_weight == 0 or lora)
         model.student.eval()
         with torch.no_grad():
             logits = model.student(input_ids=probe, attention_mask=attention).logits
@@ -145,41 +214,93 @@ def train():
 
     latent_alignment.load_student = observed_load
     latent_alignment.export_student = observed_export
-    config = PostTrainingConfig.model_validate({
-        "method": "latent_alignment",
-        "seed": 123,
-        "student": {"checkpoint": str(checkpoint), "trust_remote_code": True},
-        "dataset": {"path": str(root / "data")},
-        "output_dir": str(output),
-        "alignment": {"pool_proteins": 32},
-        # Latent-only: exercises the skipped masked forward through the runner.
-        "mlm": {"loss_weight": 0.0},
-        "lora": {"enabled": True, "rank": 2},
-        # max_steps stops mid-way through epoch 2 (2 updates per epoch).
-        "training": {"device": "cpu", "batch_size": 32, "microbatch_size": 16, "max_steps": 3},
-    })
-    if sys.argv[3] == "single":
-        config = PostTrainingConfig.model_validate({
-            **config.model_dump(),
-            "alignment": {
-                "projection_dim": 12, "pool_proteins": 16, "loss_weight": 0.2,
-                "initial_temperature": 0.2, "min_inverse_temperature": 0.5,
-            },
-            "mlm": {
-                "loss_weight": 0.4,
-                "mask_probability": 1.0, "mask_replace_probability": 1.0,
-                "random_replace_probability": 0.0,
-            },
+    config = PostTrainingConfig.model_validate(
+        {
+            "method": "latent_alignment",
+            "seed": 123,
+            "student": {"checkpoint": str(checkpoint), "trust_remote_code": True},
+            "dataset": {"path": str(root / "data")},
+            "output_dir": str(output),
+            "alignment": {"pool_proteins": 32},
+            # Latent-only: exercises the skipped masked forward through the runner.
+            "mlm": {"loss_weight": 0.0},
+            "lora": {"enabled": True, "rank": 2},
+            # max_steps stops mid-way through epoch 2 (2 updates per epoch).
             "training": {
-                **config.training.model_dump(), "epochs": 2, "max_steps": None, "batch_size": 48,
-                "microbatch_size": 8,
-                "betas": (0.8, 0.9), "weight_decay": 0.02, "gradient_clip": 0.5,
-                "validation_interval": 1,
+                "device": "cpu",
+                "batch_size": 32,
+                "microbatch_size": 16,
+                "max_steps": 3,
             },
-            "lora": {"enabled": False},
-            "wandb": {"enabled": True},
-        })
+        }
+    )
+    if sys.argv[3] == "backbone":
+
+        class FakeTeacher:
+            embedding_dim = dimension
+            calls = 0
+
+            def __init__(self, checkpoint, device):
+                self.device = device
+
+            def encode_batch(self, coordinates):
+                FakeTeacher.calls += 1
+                return [
+                    torch.from_numpy(
+                        value.reshape(len(value), 9)[:, :dimension].copy()
+                    ).to(self.device)
+                    for value in coordinates
+                ]
+
+        latent_alignment.MiAEEncoder = FakeTeacher
+        config = PostTrainingConfig.model_validate(
+            {
+                **config.model_dump(),
+                "dataset": {
+                    "kind": "backbone_pool",
+                    "path": str(root / "backbones"),
+                    "min_ptm": 0.8,
+                    "min_mean_plddt": 0.8,
+                },
+                "teacher": {"checkpoint": str(root / "teacher")},
+                "sampling_seed": 456,
+            }
+        )
+    if sys.argv[3] == "single":
+        config = PostTrainingConfig.model_validate(
+            {
+                **config.model_dump(),
+                "alignment": {
+                    "projection_dim": 12,
+                    "pool_proteins": 16,
+                    "loss_weight": 0.2,
+                    "initial_temperature": 0.2,
+                    "min_inverse_temperature": 0.5,
+                },
+                "mlm": {
+                    "loss_weight": 0.4,
+                    "mask_probability": 1.0,
+                    "mask_replace_probability": 1.0,
+                    "random_replace_probability": 0.0,
+                },
+                "training": {
+                    **config.training.model_dump(),
+                    "epochs": 2,
+                    "max_steps": None,
+                    "batch_size": 48,
+                    "microbatch_size": 8,
+                    "betas": (0.8, 0.9),
+                    "weight_decay": 0.02,
+                    "gradient_clip": 0.5,
+                    "validation_interval": 1,
+                },
+                "lora": {"enabled": False},
+                "wandb": {"enabled": True},
+            }
+        )
     run_record = latent_alignment.run(config)
+    if sys.argv[3] == "backbone":
+        assert FakeTeacher.calls > 0
     assert run_record["status"] == "completed"
     expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
     steps_per_epoch = 64 // config.training.batch_size
@@ -188,14 +309,31 @@ def train():
     assert run_record["results"]["training"]["steps"] == steps
     assert run_record["results"]["training"]["epochs"] == epochs
     assert run_record["checkpoint"]["selection"] == (
-        f"final_after_{steps}_steps" if config.training.max_steps else f"final_after_{epochs}_epochs"
+        f"final_after_{steps}_steps"
+        if config.training.max_steps
+        else f"final_after_{epochs}_epochs"
     )
-    assert run_record["results"]["training"]["dropped_proteins_per_epoch"] == 64 % config.training.batch_size
+    assert (
+        run_record["results"]["training"]["dropped_proteins_per_epoch"]
+        == 64 % config.training.batch_size
+    )
     assert run_record["results"]["training"]["proteins"] == 64
-    assert run_record["provenance"]["dataset_metadata"]["preparation_note"] == "producer provenance is preserved"
+    if sys.argv[3] == "backbone":
+        assert (
+            run_record["provenance"]["dataset_metadata"]["eligible_training_records"]
+            == 64
+        )
+        assert run_record["provenance"]["seeds"]["sampling"] == 456
+    else:
+        assert (
+            run_record["provenance"]["dataset_metadata"]["preparation_note"]
+            == "producer provenance is preserved"
+        )
     resolved = run_record["config"]
     assert resolved["training"]["device"] == "cpu"
-    assert resolved["dataset"]["path"] == str((root / "data").absolute())
+    assert resolved["dataset"]["path"] == str(
+        (root / ("backbones" if sys.argv[3] == "backbone" else "data")).absolute()
+    )
     assert run_record["provenance"]["hub_revision"] is None
     assert resolved["mlm"]["loss_weight"] == config.mlm.loss_weight
     training_metrics = run_record["results"]["training"]["metrics"]
@@ -208,13 +346,20 @@ def train():
     assert run_record["checkpoint"]["path"] == str(output / "amplify")
     assert json.loads((output / "run.json").read_text()) == run_record
     assert {path.name for path in output.iterdir()} == {
-        "amplify", "run.json", *(f"epoch_{epoch}" for epoch in range(1, epochs))
+        "amplify",
+        "run.json",
+        *(f"epoch_{epoch}" for epoch in range(1, epochs)),
     }
-    assert [entry["epoch"] for entry in run_record["checkpoints"]] == list(range(1, epochs + 1))
+    assert [entry["epoch"] for entry in run_record["checkpoints"]] == list(
+        range(1, epochs + 1)
+    )
     assert run_record["checkpoints"][-1]["path"] == str(output / "amplify")
     assert run_record["checkpoints"][-1]["step"] == steps
     # The last update is validated even when it falls mid-epoch.
-    assert run_record["checkpoints"][-1]["validation"] != run_record["checkpoints"][-2]["validation"]
+    assert (
+        run_record["checkpoints"][-1]["validation"]
+        != run_record["checkpoints"][-2]["validation"]
+    )
     for entry in run_record["checkpoints"][:-1]:
         assert (Path(entry["path"]) / expected_source).is_file()
         assert "latent" in entry["validation"]
@@ -222,14 +367,16 @@ def train():
     assert not (output / "amplify/unrelated.py").exists()
     if sys.argv[3] == "single":
         assert [call.kwargs["step"] for call in tracker.log.call_args_list] == [0, 1, 2]
-        assert tracker.log.call_args_list[-1].args[0]["train/total"] == (
-            run_record["results"]["training"]["metrics"]["total"]
+        assert (
+            tracker.log.call_args_list[-1].args[0]["train/total"]
+            == (run_record["results"]["training"]["metrics"]["total"])
         )
         # Effective temperature (InfoNCE here, so no SigLIP bias is logged).
         assert 0 < tracker.log.call_args_list[-1].args[0]["train/temperature"] <= 2.0
         assert "train/logit_bias" not in tracker.log.call_args_list[-1].args[0]
-        assert tracker.log.call_args_list[-1].args[0]["validation/mlm"] == (
-            run_record["results"]["validation"]["mlm"]
+        assert (
+            tracker.log.call_args_list[-1].args[0]["validation/mlm"]
+            == (run_record["results"]["validation"]["mlm"])
         )
         tracker.finish.assert_called_once_with(exit_code=0)
     try:
@@ -244,10 +391,14 @@ def reload():
     from transformers import AutoModelForMaskedLM, AutoTokenizer
 
     student = AutoModelForMaskedLM.from_pretrained(
-        output / "amplify", trust_remote_code=True, local_files_only=True,
+        output / "amplify",
+        trust_remote_code=True,
+        local_files_only=True,
     ).eval()
     tokenizer = AutoTokenizer.from_pretrained(
-        output / "amplify", trust_remote_code=True, local_files_only=True,
+        output / "amplify",
+        trust_remote_code=True,
+        local_files_only=True,
     )
     assert tokenizer("AML")["input_ids"] == probe.tolist()[0]
     expected = torch.load(root / "expected.pt", weights_only=True)

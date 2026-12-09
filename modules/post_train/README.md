@@ -39,33 +39,38 @@ The runner uses the first visible CUDA GPU, respecting scheduler allocations and
 CPU. Explicit overrides are available: `training.device=cuda:0`, or
 `training.device=cpu` for small checks.
 
-To compute targets from the validated backbone pool instead of precomputed
+To compute targets from the released backbone dataset instead of precomputed
 embeddings, set:
 
 ```bash
 dataset.kind=backbone_pool \
-dataset.path=/network/scratch/o/oseaj/amplify/post_train_data/upload_data/atlas_backbones \
-teacher.checkpoint=/network/scratch/o/oseaj/amplify/post_train_data/checkpoints/miae-l \
+dataset.path=/absolute/path/to/atlas_backbones_release \
+teacher.checkpoint=/absolute/path/to/miae-l \
 training.max_steps=100
 ```
 
-For a packaged backbone pool, `dataset.path` accepts the package directory,
-`dataset.json`, or `backbones.sqlite`. The loader uses the manifest's relative
-index, shard, and split-audit paths, and checks the completion records in the
-stage audit. It does not consult the original work-directory path. The current
-package is a symlink view; dereference its links when making a portable copy.
-Packaged shards are checked by indexed size and sampled record contents, not
-modification time, so copied packages remain usable.
+The local directory must contain `shards/train-*.parquet` and
+`shards/validation-*.parquet`. Alternatively, set `dataset.path` to
+`flair-bio/amplify-structural-data` and optionally `dataset.revision` to a Hub
+commit. The resolved Hub commit is recorded in `run.json`. No SQLite index,
+`records.parquet`, or separate metadata is required. Dataset files are never
+modified; Hub caches and run outputs must be outside the dataset directory.
 
-The original work-directory layout is also supported and still requires
-`backbone_index/complete.json`. Both layouts preserve the fixed validation split
-and ignore excluded records.
-Training trusts the packaged split assignments without runtime sequence
-deduplication or train/validation overlap scanning. `teacher.checkpoint` points to the local
-Hugging Face MiAE-L checkpoint. The MiAE encoder implementation is vendored
-locally; this mode does not import `amplify-downstream-data-prep`.
+The loader trusts the supplied splits and streams rows from Parquet. It scans
+the length and requested quality columns once at startup to count eligible
+training proteins and check model context length. Set `dataset.min_ptm` and/or
+`dataset.min_mean_plddt` to filter training only; missing scores fail an active
+filter. Validation remains unchanged. Both scores use a 0–1 scale; this release
+already requires pTM >= 0.60 and mean pLDDT >= 0.80.
 
-### Use a pre-downloaded Hugging Face dataset
+Training uses seeded buffered shuffling, which approximates rather than
+guarantees uniform record order; nearby records can remain correlated.
+`training.shuffle_buffer_size` controls its memory/randomness tradeoff.
+Cluster-balanced sampling is not supported. The
+MiAE-L checkpoint is loaded once from `teacher.checkpoint`; its encoder is
+frozen, and its per-residue targets are computed on demand.
+
+### Use a pre-downloaded Hugging Face embedding dataset
 
 Download the dataset before launching training, keeping `dataset.json` and its
 relative embedding paths together. Point `dataset.path` at the downloaded
@@ -81,7 +86,7 @@ local path fails rather than falling back to a Hub download. Leave
 `dataset.revision` unset for local data. For reproducibility, pin and record the
 Hub commit when downloading.
 
-### Alternatively, load directly from the Hub
+### Alternatively, load an embedding dataset directly from the Hub
 
 The same setting also accepts a Hub dataset ID:
 
@@ -205,10 +210,8 @@ across runs, hardware or software versions is not guaranteed.
 Override the top-level seed with `seed=123`; it controls initialization,
 training randomness and diagnostic validation masking. Set `sampling_seed`
 independently to hold record sampling fixed while varying training seeds (or
-vice versa). When `ablation_metadata` sidecars (`quality_metadata.parquet`,
-`training_clusters.parquet`, and audit/completion markers) are present in a
-backbone pool, they are validated by record ID, recorded in `run.json`, and
-used for `training.sampling_policy=cluster_balanced`.
+vice versa). Backbone shuffling also depends on the shuffle buffer size and
+dataset shard layout.
 
 ## Monitor training and validation
 

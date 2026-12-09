@@ -7,6 +7,7 @@ from typing import Protocol
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 
 from modules.post_train.src.config import MLMConfig
 from modules.post_train.src.dataset.backbone_pool import BackboneRecord
@@ -23,8 +24,8 @@ class StructuralEncoder(Protocol):
     embedding_dim: int
 
     def encode_batch(
-        self, coordinate_batch: list[np.ndarray]
-    ) -> list[np.ndarray | torch.Tensor]: ...
+        self, coordinate_batch: list[NDArray[np.float32]]
+    ) -> Sequence[NDArray[np.float32] | torch.Tensor]: ...
 
 
 def collate_records(
@@ -35,8 +36,6 @@ def collate_records(
     vocabulary: Vocabulary,
     mlm: MLMConfig | None = None,
     structural_encoder: StructuralEncoder | None = None,
-    include_structure_targets: bool = True,
-    embedding_storage_device: torch.device | str | None = None,
 ) -> Batch:
     mlm = mlm if mlm is not None else MLMConfig()
     if not records:
@@ -54,7 +53,24 @@ def collate_records(
         clean[index, : length + 2] = torch.tensor(vocabulary.encode(row.sequence))
         attention[index, : length + 2] = True
         residues[index, 1 : length + 1] = True
-        vectors.append(torch.from_numpy(read_embeddings(row)))
+        if isinstance(row, Record):
+            vectors.append(torch.from_numpy(read_embeddings(row)))
+    if backbone_records:
+        if structural_encoder is None:
+            raise ValueError("Backbone records require a structural encoder.")
+        backbone_rows = [row for row in records if isinstance(row, BackboneRecord)]
+        targets = structural_encoder.encode_batch(
+            [row.coordinates for row in backbone_rows]
+        )
+        if len(targets) != len(backbone_rows):
+            raise ValueError("Structural encoder returned the wrong number of targets.")
+        for row, target in zip(backbone_rows, targets, strict=True):
+            value = torch.as_tensor(target)
+            if value.shape != (len(row.sequence), structural_encoder.embedding_dim):
+                raise ValueError(
+                    f"{row.id}: structural targets must be residue-aligned."
+                )
+            vectors.append(value)
     masked, labels = clean.clone(), torch.full_like(clean, -100)
     chosen = (
         torch.rand(clean.shape, generator=generator) < mlm.mask_probability
@@ -86,7 +102,5 @@ def collate_records(
     }
     return {
         **{key: value.to(device) for key, value in batch.items()},
-        "embeddings": torch.cat(vectors).to(
-            device if embedding_storage_device is None else embedding_storage_device
-        ),
+        "embeddings": torch.cat(vectors).to(device),
     }
