@@ -66,9 +66,11 @@ already requires pTM >= 0.60 and mean pLDDT >= 0.80.
 Training uses seeded buffered shuffling, which approximates rather than
 guarantees uniform record order; nearby records can remain correlated.
 `training.shuffle_buffer_size` controls its memory/randomness tradeoff.
-Cluster-balanced sampling is not supported. The
-MiAE-L checkpoint is loaded once from `teacher.checkpoint`; its encoder is
-frozen, and its per-residue targets are computed on demand.
+Cluster-balanced sampling is not supported. The MiAE-L checkpoint is loaded
+once from `teacher.checkpoint`; its encoder is frozen, and its per-residue
+targets are computed on demand. The `post_train` extra installs the pinned
+TEDBench package providing its model architecture. Run
+`uv sync --extra post_train` before using `uv run --no-sync`.
 
 ### Use a pre-downloaded Hugging Face embedding dataset
 

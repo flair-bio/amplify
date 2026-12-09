@@ -1,9 +1,8 @@
-"""Frozen MiAE-L encoding from the local checkpoint and vendored architecture."""
+"""Frozen MiAE-L encoding from a local checkpoint using TEDBench."""
 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -20,25 +19,35 @@ class MiAEEncoder:
         ):
             raise FileNotFoundError(f"Incomplete local MiAE-L checkpoint: {checkpoint}")
 
-        vendor_root = Path(__file__).resolve().parents[2] / "vendor"
-        if not vendor_root.is_dir():
-            raise FileNotFoundError(
-                f"Vendored MiAE architecture is missing: {vendor_root}"
-            )
-        if str(vendor_root) not in sys.path:
-            sys.path.insert(0, str(vendor_root))
-        from tedbench.model import MiAE
-
         config = json.loads((checkpoint / "config.json").read_text())
+        model_config = config.get("model")
         if (
-            config.pop("_model_class", None) != "miae"
-            or config.get("model", {}).get("use_seq_input") is not False
+            config.get("_model_class") != "miae"
+            or not isinstance(model_config, dict)
+            or model_config.get("_target_") != "tedbench.model.miae_model"
+            or model_config.get("name") not in {"miae_l", "mae_large"}
+            or model_config.get("use_seq_input") is not False
+            or model_config.get("masking_strategy", "fixed")
+            not in {"fixed", "random", "span", "uniform", "alternating"}
+            or type(model_config.get("use_inverse_folding_loss", True)) is not bool
+            or set(model_config)
+            - {
+                "_target_",
+                "name",
+                "use_seq_input",
+                "masking_strategy",
+                "use_inverse_folding_loss",
+            }
         ):
             raise ValueError("Expected the structure-only MiAE-L configuration.")
         from omegaconf import OmegaConf
+        from tedbench.model import MiAE
 
+        teacher_config = OmegaConf.create(
+            {"model": model_config, "mask_ratio": 0.0, "noise": 0.0}
+        )
         with torch.random.fork_rng(devices=[]):
-            wrapper = MiAE(OmegaConf.create(config))
+            wrapper = MiAE(teacher_config)
         wrapper.load_state_dict(
             torch.load(
                 checkpoint / "pytorch_model.bin",
