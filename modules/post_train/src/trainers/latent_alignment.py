@@ -1,11 +1,9 @@
-"""Latent-alignment optimization, gradient-cache replay and MLM diagnostics."""
+"""Latent-alignment optimization, gradient-cache replay and validation diagnostics."""
 
 from __future__ import annotations
 
-import random
 from typing import Any
 
-import numpy as np
 import torch
 from tqdm.auto import tqdm
 
@@ -18,74 +16,42 @@ from modules.post_train.src.dataset.collator import Batch, collate_records
 from modules.post_train.src.dataset.manifest import Record
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.model.tokenization import Vocabulary
-from modules.post_train.src.trainers.losses import contrastive_chunk, mlm_sum
+from modules.post_train.src.trainers.losses import (
+    contrastive_chunk,
+    mlm_sum,
+    sigmoid_chunk,
+)
+from modules.post_train.src.utils.seed import capture_rng, restore_rng
 
 
-def seed_everything(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
-
-def sample_training_indices(
-    record_count: int,
-    batch_size: int,
-    generator: random.Random,
-) -> list[int]:
-    if record_count < batch_size:
-        raise ValueError("A training batch cannot exceed the unique record count.")
-    return generator.sample(range(record_count), batch_size)
-
-
-def sample_cluster_balanced_indices(
-    clusters: TrainingClusters,
-    batch_size: int,
-    generator: random.Random,
-) -> list[int]:
-    cluster_count = clusters.cluster_count
-    if cluster_count < batch_size:
-        raise ValueError(
-            "A training batch cannot exceed the number of eligible training clusters."
+def latent_chunk(
+    model: AlignmentModel,
+    sequence: torch.Tensor,
+    structure: torch.Tensor,
+    start: int,
+    stop: int,
+) -> torch.Tensor:
+    """Configured pool loss for anchors start:stop; chunks sum to the pool mean."""
+    options = model.alignment
+    if options.loss == "siglip":
+        assert model.logit_bias is not None
+        return sigmoid_chunk(
+            sequence,
+            structure,
+            model.logit_scale,
+            model.logit_bias,
+            start,
+            stop,
+            min_inverse_temperature=options.min_inverse_temperature,
         )
-    chosen_clusters = generator.sample(range(cluster_count), batch_size)
-    offsets = clusters.offsets
-    members = clusters.members
-    return [
-        int(
-            members[
-                generator.randrange(int(offsets[cluster]), int(offsets[cluster + 1]))
-            ]
-        )
-        for cluster in chosen_clusters
-    ]
-
-
-def capture_rng(device: torch.device) -> tuple[Any, ...]:
-    return (
-        random.getstate(),
-        np.random.get_state(),
-        torch.get_rng_state(),
-        torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    return contrastive_chunk(
+        sequence,
+        structure,
+        model.logit_scale,
+        start,
+        stop,
+        min_inverse_temperature=options.min_inverse_temperature,
     )
-
-
-def restore_rng(state: tuple[Any, ...], device: torch.device) -> None:
-    random.setstate(state[0])
-    np.random.set_state(state[1])
-    torch.set_rng_state(state[2])
-    if state[3] is not None:
-        torch.cuda.set_rng_state(state[3], device)
-
-
-def _batch_on_device(batch: Batch, device: torch.device) -> Batch:
-    return {
-        key: value.to(device, non_blocking=value.device.type == "cpu")
-        for key, value in batch.items()
-    }
 
 
 def cached_backward(
@@ -94,10 +60,14 @@ def cached_backward(
     pool_microbatches: int,
     *,
     mlm_weight: float,
-    anchor_chunk_size: int = 256,
+    anchor_chunk_size: int = 1024,
     verify_replay: bool = False,
 ) -> dict[str, float | int]:
-    """Accumulate one update's gradients; caller zeroes, clips and steps."""
+    """Accumulate one update's gradients; caller zeroes, clips and steps.
+
+    RNG order matches a dense pass running every clean (alignment) forward, then
+    every masked (MLM) forward. The masked forward is skipped when mlm_weight is 0.
+    """
     if (
         pool_microbatches < 1
         or anchor_chunk_size < 1
@@ -106,13 +76,14 @@ def cached_backward(
     ):
         raise ValueError("Require complete contrastive pools and positive chunk sizes.")
     device = batches[0]["input_ids"].device
+    use_mlm = mlm_weight > 0
     states, sequence_parts, structure_parts, sizes = [], [], [], []
     masked_count = sum(int((batch["mlm_labels"] != -100).sum()) for batch in batches)
     with torch.no_grad():
         for batch in batches:
             device_batch = _batch_on_device(batch, device)
             states.append(capture_rng(device))
-            output = forward(model, device_batch)
+            output = forward(model, batch, mlm=False)
             sequence_parts.append(output["sequence"].detach())
             structure_parts.append(output["structure"].detach())
             sizes.append(len(output["sequence"]))
@@ -131,13 +102,12 @@ def cached_backward(
         if pool_size < 2:
             raise ValueError("A contrastive pool needs at least two residues.")
         for start in range(0, pool_size, anchor_chunk_size):
-            loss = contrastive_chunk(
+            loss = latent_chunk(
+                model,
                 sequence[offset : offset + pool_size],
                 structure[offset : offset + pool_size],
-                model.logit_scale,
                 start,
                 min(start + anchor_chunk_size, pool_size),
-                min_inverse_temperature=model.alignment.min_inverse_temperature,
             ) * (pool_size / total_residues)
             (model.alignment.loss_weight * loss).backward()
             latent_value += float(loss.detach())
@@ -145,11 +115,11 @@ def cached_backward(
     sequence_gradient, structure_gradient = sequence.grad, structure.grad
     assert sequence_gradient is not None and structure_gradient is not None
     offset = 0
+    mlm_state = after_cache
     try:
         for state, batch, size in zip(states, batches, sizes, strict=True):
             restore_rng(state, device)
-            device_batch = _batch_on_device(batch, device)
-            output = forward(model, device_batch)
+            output = forward(model, batch, mlm=False)
             if verify_replay:
                 for key, expected in (("sequence", sequence), ("structure", structure)):
                     torch.testing.assert_close(
@@ -166,28 +136,40 @@ def cached_backward(
                 output["structure"].to(structure_gradient.dtype)
                 * structure_gradient[offset : offset + size]
             ).sum()
-            mlm = mlm_sum(output["mlm_logits"], device_batch["mlm_labels"]) / max(
-                1, masked_count
-            )
-            (surrogate + mlm_weight * mlm).backward()
-            mlm_value += float(mlm.detach())
+            if use_mlm:
+                restore_rng(mlm_state, device)
+                logits = forward(model, batch, align=False)["mlm_logits"]
+                mlm_state = capture_rng(device)
+                mlm = mlm_sum(logits, batch["mlm_labels"]) / max(1, masked_count)
+                surrogate = surrogate + mlm_weight * mlm
+                mlm_value += float(mlm.detach())
+                del logits, mlm
+            surrogate.backward()
             offset += size
-            del output, device_batch, surrogate, mlm
+            del output, surrogate
     finally:
-        restore_rng(after_cache, device)
-    return {
-        "mlm": mlm_value,
+        restore_rng(mlm_state, device)
+    metrics: dict[str, float | int] = {
         "latent": latent_value,
         "total": (mlm_weight * mlm_value + model.alignment.loss_weight * latent_value),
         "masked_residues": masked_count,
         "aligned_residues": total_residues,
     }
+    # Training MLM is unmeasured when skipped; validation still reports it.
+    return {"mlm": mlm_value, **metrics} if use_mlm else metrics
 
 
 def make_optimizer(model: AlignmentModel, options: TrainingConfig) -> torch.optim.AdamW:
     return torch.optim.AdamW(
         [
-            {"params": model.student.parameters(), "lr": options.encoder_lr},
+            {
+                "params": [
+                    parameter
+                    for parameter in model.student.parameters()
+                    if parameter.requires_grad
+                ],
+                "lr": options.encoder_lr,
+            },
             {
                 "params": [
                     parameter
@@ -218,7 +200,7 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
                     "mlm_decoder"
                     if name.startswith("student.lm_head.")
                     else "temperature"
-                    if name == "logit_scale"
+                    if name in ("logit_scale", "logit_bias")
                     else "projections"
                 )
             )
@@ -230,7 +212,7 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
 
 
 @torch.no_grad()
-def validation_mlm(
+def validate(
     model: AlignmentModel,
     records: list[Record | BackboneRecord],
     seed: int,
@@ -238,39 +220,61 @@ def validation_mlm(
     *,
     vocabulary: Vocabulary,
     mlm: MLMConfig | None = None,
+    pool_proteins: int = 256,
+    microbatch_size: int = 32,
+    anchor_chunk_size: int = 1024,
 ) -> dict[str, Any]:
+    """Fixed-mask MLM, latent loss and seq->struct top-1 over deterministic pools."""
+    if min(pool_proteins, microbatch_size, anchor_chunk_size) < 1:
+        raise ValueError(
+            "Validation pool, microbatch and chunk sizes must be positive."
+        )
     was_training = model.training
     rng = capture_rng(device)
     model.eval()
     generator = torch.Generator().manual_seed(seed)
+    ordered = sorted(records, key=lambda row: (row.source, row.id))
     per_source: dict[str, list[float]] = {}
+    latent_sum, correct, aligned = 0.0, 0, 0
     try:
-        for row in tqdm(
-            sorted(records, key=lambda row: (row.source, row.id)),
+        with tqdm(
+            total=len(ordered),
             desc="Validation",
             unit="protein",
             leave=False,
             dynamic_ncols=True,
-        ):
-            batch = collate_records(
-                [row],
-                generator,
-                device,
-                vocabulary=vocabulary,
-                mlm=mlm,
-                include_structure_targets=False,
-            )
-            with torch.autocast(
-                device_type=device.type,
-                dtype=torch.bfloat16,
-                enabled=device.type == "cuda",
-            ):
-                logits = model.student(
-                    input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]
-                ).logits
-            entry = per_source.setdefault(row.source, [0.0, 0.0])
-            entry[0] += float(mlm_sum(logits, batch["mlm_labels"]))
-            entry[1] += int((batch["mlm_labels"] != -100).sum())
+        ) as progress:
+            for begin in range(0, len(ordered), pool_proteins):
+                pool = ordered[begin : begin + pool_proteins]
+                sequence_parts, structure_parts = [], []
+                for micro in range(0, len(pool), microbatch_size):
+                    rows = pool[micro : micro + microbatch_size]
+                    batch = collate_records(
+                        rows, generator, device, vocabulary=vocabulary, mlm=mlm
+                    )
+                    output = forward(model, batch)
+                    for index, row in enumerate(rows):
+                        labels = batch["mlm_labels"][index]
+                        entry = per_source.setdefault(row.source, [0.0, 0.0])
+                        entry[0] += float(mlm_sum(output["mlm_logits"][index], labels))
+                        entry[1] += int((labels != -100).sum())
+                    sequence_parts.append(output["sequence"].float())
+                    structure_parts.append(output["structure"].float())
+                    progress.update(len(rows))
+                sequence, structure = (
+                    torch.cat(sequence_parts),
+                    torch.cat(structure_parts),
+                )
+                for start in range(0, len(sequence), anchor_chunk_size):
+                    stop = min(start + anchor_chunk_size, len(sequence))
+                    # Chunk losses sum to the pool mean; weight pools by residues.
+                    latent_sum += float(
+                        latent_chunk(model, sequence, structure, start, stop)
+                    ) * len(sequence)
+                    predicted = (sequence[start:stop] @ structure.T).argmax(dim=-1)
+                    target = torch.arange(start, stop, device=predicted.device)
+                    correct += int((predicted == target).sum())
+                aligned += len(sequence)
     finally:
         model.train(was_training)
         restore_rng(rng, device)
@@ -282,7 +286,10 @@ def validation_mlm(
     }
     return {
         "mlm": sum(entry[0] for entry in per_source.values()) / count,
+        "latent": latent_sum / aligned,
+        "retrieval_accuracy": correct / aligned,
         "masked_residues": count,
+        "aligned_residues": aligned,
         "proteins": len(records),
         "sources": source_means,
         "balanced_mlm": sum(source_means.values()) / len(source_means),

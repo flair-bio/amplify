@@ -12,7 +12,7 @@ from modules.post_train.src.config import MLMConfig
 from modules.post_train.src.dataset.backbone_pool import BackboneRecord
 from modules.post_train.src.dataset.manifest import (
     Record,
-    load_embeddings,
+    read_embeddings,
 )
 from modules.post_train.src.model.tokenization import Vocabulary
 
@@ -54,25 +54,7 @@ def collate_records(
         clean[index, : length + 2] = torch.tensor(vocabulary.encode(row.sequence))
         attention[index, : length + 2] = True
         residues[index, 1 : length + 1] = True
-        if not backbone_records:
-            vectors.append(torch.from_numpy(load_embeddings(row)))
-    if backbone_records and include_structure_targets:
-        if structural_encoder is None:
-            raise ValueError("Backbone batches require the frozen MiAE-L encoder.")
-        backbone = [row for row in records if isinstance(row, BackboneRecord)]
-        targets = structural_encoder.encode_batch([row.coordinates for row in backbone])
-        if len(targets) != len(backbone):
-            raise ValueError(
-                "MiAE-L returned a different number of targets than inputs."
-            )
-        for row, target in zip(backbone, targets, strict=True):
-            if target.shape != (len(row.sequence), structural_encoder.embedding_dim):
-                raise ValueError(f"{row.id}: MiAE-L targets are not residue-aligned.")
-            vectors.append(
-                target if isinstance(target, torch.Tensor) else torch.from_numpy(target)
-            )
-    elif backbone_records:
-        vectors.append(torch.empty((0, 0), dtype=torch.float32))
+        vectors.append(torch.from_numpy(read_embeddings(row)))
     masked, labels = clean.clone(), torch.full_like(clean, -100)
     chosen = (
         torch.rand(clean.shape, generator=generator) < mlm.mask_probability

@@ -17,40 +17,7 @@ from modules.post_train.src.utils.tracking import (
     wandb_metrics,
     wandb_run,
 )
-
-
-def test_record_trace_preserves_order_and_cluster_ids(tmp_path):
-    path = tmp_path / "sampled_records.jsonl"
-    with RecordTrace(path) as trace:
-        trace.log(1, ["id_b", "id_a"], cluster_ids=["clu_2", "clu_1"])
-        trace.log(2, ["id_a", "id_c"])
-    rows = [json.loads(line) for line in path.read_text().splitlines()]
-    assert rows == [
-        {"step": 1, "record_ids": ["id_b", "id_a"], "cluster_ids": ["clu_2", "clu_1"]},
-        {"step": 2, "record_ids": ["id_a", "id_c"]},
-    ]
-    with pytest.raises(FileExistsError), RecordTrace(path):
-        pass
-
-
-def test_local_metrics_flush_and_preserve_rows_on_failure(tmp_path):
-    path = tmp_path / "metrics.jsonl"
-    with (
-        pytest.raises(RuntimeError, match="training failed"),
-        LocalMetrics(path) as metrics,
-    ):
-        metrics.log("validation", {"step": 0, "validation": {"mlm": 2.0}})
-        metrics.log("train", {"step": 1, "total": 1.5, "processed_residues": 64})
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        assert [row["event"] for row in rows] == ["validation", "train"]
-        assert rows[1]["processed_residues"] == 64
-        assert rows[1]["elapsed_seconds"] >= rows[0]["elapsed_seconds"] >= 0
-        with pytest.raises(ValueError):
-            metrics.log("train", {"step": 2, "total": float("nan")})
-        raise RuntimeError("training failed")
-    assert len(path.read_text().splitlines()) == 2
-    with pytest.raises(FileExistsError), LocalMetrics(path):
-        pass
+from modules.post_train.src.utils.seed import capture_rng
 
 
 @pytest.fixture

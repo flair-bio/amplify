@@ -73,11 +73,27 @@ class WandbConfig(BaseModel):
 class AlignmentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    loss: Literal["infonce", "siglip"] = "infonce"
     projection_dim: int = Field(512, gt=0)
     pool_proteins: int = Field(256, gt=0)
     loss_weight: float = Field(0.5, ge=0, allow_inf_nan=False)
     initial_temperature: float = Field(0.07, gt=0, allow_inf_nan=False)
     min_inverse_temperature: float = Field(0.01, gt=0, allow_inf_nan=False)
+    # SigLIP only: initial value of the learnable logit bias.
+    initial_bias: float = Field(-10.0, allow_inf_nan=False)
+
+
+class LoRAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    rank: int = Field(8, gt=0)
+    alpha: float = Field(16.0, gt=0, allow_inf_nan=False)
+    # Matched against the last part of each nn.Linear module name.
+    target_modules: list[str] = Field(
+        default_factory=lambda: ["qkv_proj", "o_proj", "gate_up_proj", "down_proj"],
+        min_length=1,
+    )
 
 
 class MLMConfig(BaseModel):
@@ -104,17 +120,17 @@ class TrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     device: str = "auto"
+    epochs: int = Field(1, gt=0)
+    max_steps: int | None = Field(None, gt=0)
     batch_size: int = Field(256, gt=0)
-    microbatch_size: int = Field(16, gt=0)
+    microbatch_size: int = Field(32, gt=0)
     encoder_lr: float = Field(3e-6, gt=0, allow_inf_nan=False)
     head_lr: float = Field(1e-3, gt=0, allow_inf_nan=False)
     betas: tuple[AdamBeta, AdamBeta] = (0.9, 0.95)
     weight_decay: float = Field(0.01, ge=0, allow_inf_nan=False)
     gradient_clip: float = Field(1.0, gt=0, allow_inf_nan=False)
     validation_interval: int = Field(25, gt=0)
-    anchor_chunk_size: int = Field(256, gt=0)
-    max_steps: int | None = Field(None, gt=0)
-    sampling_policy: Literal["uniform_record", "cluster_balanced"] = "uniform_record"
+    anchor_chunk_size: int = Field(1024, gt=0)
 
     @model_validator(mode="after")
     def validate_device(self) -> TrainingConfig:
@@ -134,6 +150,7 @@ class PostTrainingConfig(BaseModel):
     output_dir: Path
     teacher: StructuralTeacherConfig = Field(default_factory=StructuralTeacherConfig)
     alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
+    lora: LoRAConfig = Field(default_factory=LoRAConfig)
     mlm: MLMConfig = Field(default_factory=MLMConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     wandb: WandbConfig = Field(default_factory=WandbConfig)
@@ -161,6 +178,3 @@ class PostTrainingConfig(BaseModel):
                     "cluster_balanced sampling requires training.max_steps."
                 )
         return self
-
-
-StructuralAlignmentConfig = PostTrainingConfig

@@ -12,7 +12,7 @@ from typing import IO, Any, Self, cast
 import torch
 
 from modules.post_train.src.config import PostTrainingConfig
-from modules.post_train.src.trainers.latent_alignment import capture_rng, restore_rng
+from modules.post_train.src.utils.seed import capture_rng, restore_rng
 
 
 class LocalMetrics:

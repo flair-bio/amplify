@@ -10,6 +10,13 @@ from collections.abc import Sequence
 from modules.core.utils.config_loader import load_and_parse
 from modules.post_train.src.config import PostTrainingConfig
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    stream=sys.stdout,
+    force=True,
+)
 logger = logging.getLogger(__name__)
 
 
@@ -32,12 +39,6 @@ def parse_cli(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_cli(argv)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stdout,
-    )
     config = load_and_parse(
         path=args.paths,
         model_cls=PostTrainingConfig,
