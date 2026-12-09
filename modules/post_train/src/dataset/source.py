@@ -25,79 +25,16 @@ from modules.post_train.src.dataset.manifest import (
 
 @dataclass
 class DataSource:
+    validation: list[Record] | list[BackboneRecord]
+    train_count: int
+    train_residues: int
+    required_positions: int
+    residues: set[str]
+    root: Path | None
+    hub_revision: str | None
+    metadata: dict[str, Any]
     prepared: PreparedDataset | None = None
     pool: BackbonePool | None = None
-
-    @property
-    def validation(self) -> list[Record] | list[BackboneRecord]:
-        if self.pool is not None:
-            return self.pool.validation
-        assert self.prepared is not None
-        return self.prepared.validation
-
-    @property
-    def train_count(self) -> int:
-        if self.pool is not None:
-            return self.pool.train_count
-        assert self.prepared is not None
-        return len(self.prepared.train)
-
-    @property
-    def train_residues(self) -> int:
-        if self.pool is not None:
-            return self.pool.train_residues
-        assert self.prepared is not None
-        return sum(len(row.sequence) for row in self.prepared.train)
-
-    @property
-    def required_positions(self) -> int:
-        if self.pool is not None:
-            return self.pool.max_length + 2
-        assert self.prepared is not None
-        return (
-            max(
-                len(row.sequence)
-                for row in self.prepared.train + self.prepared.validation
-            )
-            + 2
-        )
-
-    @property
-    def residues(self) -> set[str]:
-        if self.pool is not None:
-            return set(VALID_RESIDUES)
-        assert self.prepared is not None
-        return {
-            aa
-            for row in self.prepared.train + self.prepared.validation
-            for aa in row.sequence
-        }
-
-    @property
-    def root(self) -> Path | None:
-        if self.pool is not None:
-            return self.pool.root
-        assert self.prepared is not None
-        return self.prepared.manifest.parent
-
-    @property
-    def hub_revision(self) -> str | None:
-        if self.pool is not None:
-            return self.pool.hub_revision
-        assert self.prepared is not None
-        return self.prepared.hub_revision
-
-    @property
-    def metadata(self) -> dict[str, Any]:
-        if self.pool is not None:
-            return {
-                "kind": "backbone_pool",
-                "training_records": self.pool.total_train_count,
-                "eligible_training_records": self.train_count,
-                "validation_records": len(self.validation),
-            }
-        assert self.prepared is not None
-        return self.prepared.metadata
 
     def training_records(
         self, seed: int, buffer_size: int, generator: torch.Generator
@@ -112,8 +49,36 @@ class DataSource:
 
 def load_data_source(config: DatasetConfig) -> DataSource:
     if config.kind == "backbone_pool":
-        return DataSource(pool=BackbonePool(config))
+        pool = BackbonePool(config)
+        return DataSource(
+            validation=pool.validation,
+            train_count=pool.train_count,
+            train_residues=pool.train_residues,
+            required_positions=pool.max_length + 2,
+            residues=set(VALID_RESIDUES),
+            root=pool.root,
+            hub_revision=pool.hub_revision,
+            metadata={
+                "kind": "backbone_pool",
+                "training_records": pool.total_train_count,
+                "eligible_training_records": pool.train_count,
+                "validation_records": len(pool.validation),
+            },
+            pool=pool,
+        )
+
     prepared = load_dataset(config)
-    for row in prepared.train + prepared.validation:
+    records = prepared.train + prepared.validation
+    for row in records:
         load_embeddings(row)
-    return DataSource(prepared=prepared)
+    return DataSource(
+        validation=prepared.validation,
+        train_count=len(prepared.train),
+        train_residues=sum(len(row.sequence) for row in prepared.train),
+        required_positions=max(len(row.sequence) for row in records) + 2,
+        residues={aa for row in records for aa in row.sequence},
+        root=prepared.manifest.parent,
+        hub_revision=prepared.hub_revision,
+        metadata=prepared.metadata,
+        prepared=prepared,
+    )

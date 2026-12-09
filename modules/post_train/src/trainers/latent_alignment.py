@@ -194,17 +194,14 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
     }
     for name, parameter in model.named_parameters():
         if parameter.grad is not None:
-            role = (
-                "encoder"
-                if name.startswith("student.amplify.")
-                else (
-                    "mlm_decoder"
-                    if name.startswith("student.lm_head.")
-                    else "temperature"
-                    if name in ("logit_scale", "logit_bias")
-                    else "projections"
-                )
-            )
+            if name.startswith("student.amplify."):
+                role = "encoder"
+            elif name.startswith("student.lm_head."):
+                role = "mlm_decoder"
+            elif name in ("logit_scale", "logit_bias"):
+                role = "temperature"
+            else:
+                role = "projections"
             groups[role].append(parameter.grad.detach().float().square().sum())
     return {
         role: float(torch.stack(values).sum().sqrt()) if values else 0.0

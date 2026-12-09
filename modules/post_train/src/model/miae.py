@@ -4,42 +4,48 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
 from numpy.typing import NDArray
 
 
+def _read_model_config(checkpoint: Path) -> dict[str, Any]:
+    if (
+        not (checkpoint / "config.json").is_file()
+        or not (checkpoint / "pytorch_model.bin").is_file()
+    ):
+        raise FileNotFoundError(f"Incomplete local MiAE-L checkpoint: {checkpoint}")
+
+    config = json.loads((checkpoint / "config.json").read_text())
+    model_config = config.get("model")
+    if (
+        config.get("_model_class") != "miae"
+        or not isinstance(model_config, dict)
+        or model_config.get("_target_") != "tedbench.model.miae_model"
+        or model_config.get("name") not in {"miae_l", "mae_large"}
+        or model_config.get("use_seq_input") is not False
+        or model_config.get("masking_strategy", "fixed")
+        not in {"fixed", "random", "span", "uniform", "alternating"}
+        or type(model_config.get("use_inverse_folding_loss", True)) is not bool
+        or set(model_config)
+        - {
+            "_target_",
+            "name",
+            "use_seq_input",
+            "masking_strategy",
+            "use_inverse_folding_loss",
+        }
+    ):
+        raise ValueError("Expected the structure-only MiAE-L configuration.")
+    return model_config
+
+
 class MiAEEncoder:
     def __init__(self, checkpoint: Path, device: torch.device) -> None:
         checkpoint = checkpoint.expanduser().resolve(strict=True)
-        if (
-            not (checkpoint / "config.json").is_file()
-            or not (checkpoint / "pytorch_model.bin").is_file()
-        ):
-            raise FileNotFoundError(f"Incomplete local MiAE-L checkpoint: {checkpoint}")
-
-        config = json.loads((checkpoint / "config.json").read_text())
-        model_config = config.get("model")
-        if (
-            config.get("_model_class") != "miae"
-            or not isinstance(model_config, dict)
-            or model_config.get("_target_") != "tedbench.model.miae_model"
-            or model_config.get("name") not in {"miae_l", "mae_large"}
-            or model_config.get("use_seq_input") is not False
-            or model_config.get("masking_strategy", "fixed")
-            not in {"fixed", "random", "span", "uniform", "alternating"}
-            or type(model_config.get("use_inverse_folding_loss", True)) is not bool
-            or set(model_config)
-            - {
-                "_target_",
-                "name",
-                "use_seq_input",
-                "masking_strategy",
-                "use_inverse_folding_loss",
-            }
-        ):
-            raise ValueError("Expected the structure-only MiAE-L configuration.")
+        model_config = _read_model_config(checkpoint)
         from omegaconf import OmegaConf
         from tedbench.model import MiAE
 

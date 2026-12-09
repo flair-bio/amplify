@@ -141,7 +141,6 @@ class PostTrainingConfig(BaseModel):
 
     method: Literal["latent_alignment"] = "latent_alignment"
     seed: int = Field(42, ge=0, lt=2**32)
-    sampling_seed: int | None = Field(None, ge=0, lt=2**32)
     student: StudentConfig
     dataset: DatasetConfig
     output_dir: Path
@@ -151,10 +150,6 @@ class PostTrainingConfig(BaseModel):
     mlm: MLMConfig = Field(default_factory=MLMConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     wandb: WandbConfig = Field(default_factory=WandbConfig)
-
-    @property
-    def effective_sampling_seed(self) -> int:
-        return self.seed if self.sampling_seed is None else self.sampling_seed
 
     @model_validator(mode="after")
     def validate_batches(self) -> PostTrainingConfig:

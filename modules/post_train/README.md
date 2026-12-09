@@ -210,10 +210,8 @@ random-number generators are seeded; cuDNN deterministic mode is enabled, but
 PyTorch's global deterministic-algorithms mode is not forced. Exact repeatability
 across runs, hardware or software versions is not guaranteed.
 Override the top-level seed with `seed=123`; it controls initialization,
-training randomness and diagnostic validation masking. Set `sampling_seed`
-independently to hold record sampling fixed while varying training seeds (or
-vice versa). Backbone shuffling also depends on the shuffle buffer size and
-dataset shard layout.
+sampling, training randomness and diagnostic validation masking. Backbone
+shuffling also depends on the shuffle buffer size and dataset shard layout.
 
 ## Monitor training and validation
 

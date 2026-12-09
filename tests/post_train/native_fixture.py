@@ -263,7 +263,6 @@ def train():
                     "min_mean_plddt": 0.8,
                 },
                 "teacher": {"checkpoint": str(root / "teacher")},
-                "sampling_seed": 456,
             }
         )
     if sys.argv[3] == "single":
@@ -323,7 +322,7 @@ def train():
             run_record["provenance"]["dataset_metadata"]["eligible_training_records"]
             == 64
         )
-        assert run_record["provenance"]["seeds"]["sampling"] == 456
+        assert run_record["provenance"]["seeds"]["sampling"] == config.seed
     else:
         assert (
             run_record["provenance"]["dataset_metadata"]["preparation_note"]

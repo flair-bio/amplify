@@ -88,6 +88,24 @@ def test_reject_empty_selection_and_bad_coordinates(release):
         BackbonePool(DatasetConfig(kind="backbone_pool", path=str(root)))
 
 
+def test_nonfinite_quality_scores_are_excluded_consistently(release):
+    root, _ = release
+    path = root / "shards" / "train-00000.parquet"
+    table = pq.read_table(path)
+    table = table.set_column(
+        table.schema.get_field_index("ptm"),
+        "ptm",
+        pa.array([None, float("nan"), float("inf"), 0.9]),
+    )
+    pq.write_table(table, path)
+    pool = BackbonePool(
+        DatasetConfig(kind="backbone_pool", path=str(root), min_ptm=0.8)
+    )
+    records = list(pool.training_records(seed=12, buffer_size=10))
+    assert pool.train_count == len(records) == 1
+    assert records[0].id == "train-3"
+
+
 def test_hub_stream_is_pinned_to_resolved_revision(release):
     root, _ = release
     with (

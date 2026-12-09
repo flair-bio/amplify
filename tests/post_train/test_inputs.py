@@ -86,7 +86,6 @@ def test_yaml_accepts_nondefault_pool_and_recipe():
     assert config.training.betas == (0.8, 0.9)
     assert config.training.device == "cpu"
     assert config.seed == 123
-    assert config.effective_sampling_seed == 123
     assert config.mlm.loss_weight == 0.25
     assert config.training.max_steps == 5
 

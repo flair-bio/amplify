@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 from modules.post_train.src.config import DatasetConfig
 
 VALID_RESIDUES = frozenset("ACDEFGHIKLMNPQRSTVWY")
-ROW_COLUMNS = ["id", "sequence", "length", "coordinates", "ptm", "mean_plddt"]
+ROW_COLUMNS = ["id", "sequence", "length", "coordinates"]
 
 
 @dataclass(frozen=True)
@@ -85,8 +85,14 @@ class BackbonePool:
         if not all(self.files.values()):
             raise ValueError("Expected train and validation Parquet shards.")
 
-        self.min_ptm = config.min_ptm
-        self.min_mean_plddt = config.min_mean_plddt
+        self.quality_filters = {
+            name: threshold
+            for name, threshold in (
+                ("ptm", config.min_ptm),
+                ("mean_plddt", config.min_mean_plddt),
+            )
+            if threshold is not None
+        }
         self.validation = [
             _record(row) for row in self._rows(self.files["validation"], ROW_COLUMNS)
         ]
@@ -96,24 +102,16 @@ class BackbonePool:
         self.total_train_count = 0
         self.train_residues = 0
         self.max_length = max(len(row.sequence) for row in self.validation)
-        columns = ["length"]
-        if self.min_ptm is not None:
-            columns.append("ptm")
-        if self.min_mean_plddt is not None:
-            columns.append("mean_plddt")
+        columns = ["length", *self.quality_filters]
         for batch in self._batches(self.files["train"], columns, batch_size=8192):
             lengths = np.asarray(batch["length"].to_numpy(), dtype=np.int64)
             self.total_train_count += len(lengths)
             eligible = np.ones(len(lengths), dtype=bool)
-            if self.min_ptm is not None:
-                eligible &= (
-                    np.asarray(batch["ptm"].to_numpy(), dtype=float) >= self.min_ptm
+            for name, threshold in self.quality_filters.items():
+                values = np.asarray(
+                    batch[name].to_numpy(zero_copy_only=False), dtype=float
                 )
-            if self.min_mean_plddt is not None:
-                eligible &= (
-                    np.asarray(batch["mean_plddt"].to_numpy(), dtype=float)
-                    >= self.min_mean_plddt
-                )
+                eligible &= np.isfinite(values) & (values >= threshold)
             lengths = lengths[eligible]
             if len(lengths):
                 if (lengths <= 0).any():
@@ -150,21 +148,17 @@ class BackbonePool:
             batches.close()
 
     def _eligible(self, row: dict[str, Any]) -> bool:
-        for name, threshold in (
-            ("ptm", self.min_ptm),
-            ("mean_plddt", self.min_mean_plddt),
-        ):
-            if threshold is not None:
-                value = row[name]
-                if value is None or not np.isfinite(value) or value < threshold:
-                    return False
+        for name, threshold in self.quality_filters.items():
+            value = row[name]
+            if value is None or not np.isfinite(value) or value < threshold:
+                return False
         return True
 
     def training_records(self, seed: int, buffer_size: int) -> Iterator[BackboneRecord]:
         rng = random.Random(seed)
         files = self.files["train"].copy()
         rng.shuffle(files)
-        rows = self._rows(files, ROW_COLUMNS)
+        rows = self._rows(files, [*ROW_COLUMNS, *self.quality_filters])
         eligible = filter(self._eligible, rows)
         try:
             buffer = list(islice(eligible, buffer_size))

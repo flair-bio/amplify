@@ -24,7 +24,7 @@ from modules.post_train.src.model.alignment import (
 )
 from modules.post_train.src.model.lora import add_lora
 from modules.post_train.src.model.miae import MiAEEncoder
-from modules.post_train.src.model.tokenization import load_vocabulary
+from modules.post_train.src.model.tokenization import Vocabulary, load_vocabulary
 from modules.post_train.src.trainers.latent_alignment import (
     cached_backward,
     gradient_norms,
@@ -63,6 +63,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             "set training.device=cpu for bounded checks."
         )
     run_path = output / "run.json"
+    logger.info("Loading dataset: %s", config.dataset.path)
     source = load_data_source(config.dataset)
     try:
         return _run(config, source, device, output)
@@ -84,6 +85,63 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         raise
 
 
+def _setup_model(
+    config: PostTrainingConfig,
+    source: DataSource,
+    device: torch.device,
+    checkpoint: Path,
+    teacher_checkpoint: Path | None,
+) -> tuple[AlignmentModel, Vocabulary, MiAEEncoder | None]:
+    seed_everything(config.seed)
+    logger.info("Loading student checkpoint: %s", checkpoint)
+    vocabulary = load_vocabulary(checkpoint, residues=source.residues)
+    student = load_student(
+        checkpoint,
+        device,
+        trust_remote_code=config.student.trust_remote_code,
+        required_positions=source.required_positions,
+        vocabulary=vocabulary,
+    )
+    if config.lora.enabled:
+        adapted = add_lora(student, config.lora)
+        logger.info(
+            "LoRA (rank %d) on %d linear layers; %d trainable student parameters",
+            config.lora.rank,
+            adapted,
+            sum(p.numel() for p in student.parameters() if p.requires_grad),
+        )
+    structural_encoder = (
+        MiAEEncoder(teacher_checkpoint, device)
+        if teacher_checkpoint is not None
+        else None
+    )
+    if structural_encoder is not None:
+        teacher_dim = structural_encoder.embedding_dim
+    else:
+        assert source.prepared is not None
+        teacher_dim = source.prepared.embedding_spec.dimension
+    model = AlignmentModel(student, config.alignment, teacher_dim=teacher_dim).to(
+        device
+    )
+    return model, vocabulary, structural_encoder
+
+
+def _export_checkpoint(
+    model: AlignmentModel,
+    checkpoint: Path,
+    output: Path,
+    epoch: int,
+    step: int,
+    validation: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "epoch": epoch,
+        "step": step,
+        "path": str(export_student(model, checkpoint, output)),
+        "validation": validation,
+    }
+
+
 def _run(
     config: PostTrainingConfig,
     source: DataSource,
@@ -97,7 +155,6 @@ def _run(
         if not torch.cuda.is_bf16_supported(including_emulation=False):
             raise ValueError("CUDA training requires native BF16 support.")
     logger.info("Using device: %s", device)
-    logger.info("Loading dataset: %s", config.dataset.path)
     validation = source.validation
     train_count = source.train_count
     logger.info(
@@ -135,49 +192,14 @@ def _run(
             raise ValueError(
                 "Output and input data/checkpoint directories must not be nested."
             )
-    seed_everything(config.seed)
-    logger.info("Loading student checkpoint: %s", checkpoint)
-    vocabulary = load_vocabulary(
-        checkpoint,
-        residues=source.residues,
+    model, vocabulary, structural_encoder = _setup_model(
+        config, source, device, checkpoint, teacher_checkpoint
     )
-    student = load_student(
-        checkpoint,
-        device,
-        trust_remote_code=config.student.trust_remote_code,
-        required_positions=source.required_positions,
-        vocabulary=vocabulary,
-    )
-    if config.lora.enabled:
-        adapted = add_lora(student, config.lora)
-        logger.info(
-            "LoRA (rank %d) on %d linear layers; %d trainable student parameters",
-            config.lora.rank,
-            adapted,
-            sum(p.numel() for p in student.parameters() if p.requires_grad),
-        )
-    structural_encoder = (
-        MiAEEncoder(teacher_checkpoint, device)
-        if teacher_checkpoint is not None
-        else None
-    )
-    if structural_encoder is not None:
-        teacher_dim = structural_encoder.embedding_dim
-    else:
-        assert source.prepared is not None
-        teacher_dim = source.prepared.embedding_spec.dimension
-    model = AlignmentModel(
-        student,
-        alignment,
-        teacher_dim=teacher_dim,
-    ).to(device)
     optimizer = make_optimizer(model, options)
     # Reset model-initialization RNG consumption before seeded training batches.
     seed_everything(config.seed)
-    sampling_seed = config.effective_sampling_seed
     output.mkdir(parents=True, exist_ok=False)
     resolved = config.model_dump(mode="json")
-    resolved["sampling_seed"] = sampling_seed
     resolved["training"]["device"] = str(device)
     resolved["output_dir"] = str(output)
     resolved["student"]["checkpoint"] = str(checkpoint)
@@ -196,7 +218,7 @@ def _run(
         else "uniform_shuffle",
         "seeds": {
             "training": config.seed,
-            "sampling": sampling_seed,
+            "sampling": config.seed,
         },
     }
     if source.prepared is not None:
@@ -211,7 +233,7 @@ def _run(
     }
     run_path = output / "run.json"
     run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")
-    shuffler = torch.Generator().manual_seed(sampling_seed)
+    shuffler = torch.Generator().manual_seed(config.seed)
     # max_steps overrides epochs; its last epoch may be partial.
     steps = options.max_steps or options.epochs * steps_per_epoch
     epochs = math.ceil(steps / steps_per_epoch)
@@ -268,10 +290,9 @@ def _run(
             begin = time.perf_counter()
             epoch, epoch_step = divmod(step, steps_per_epoch)
             if not epoch_step:
-                if records is not None:
-                    records.close()
+                streams.close()
                 records = source.training_records(
-                    (sampling_seed + epoch) % 2**32,
+                    (config.seed + epoch) % 2**32,
                     options.shuffle_buffer_size,
                     shuffler,
                 )
@@ -357,37 +378,34 @@ def _run(
             del batches
             if epoch_end and not last_step:
                 progress.set_description_str(f"Exporting (epoch {epoch + 1})")
-                saved = export_student(model, checkpoint, output / f"epoch_{epoch + 1}")
-                model.train()
                 run_record["checkpoints"].append(
-                    {
-                        "epoch": epoch + 1,
-                        "step": step + 1,
-                        "path": str(saved),
-                        "validation": row["validation"],
-                    }
+                    _export_checkpoint(
+                        model,
+                        checkpoint,
+                        output / f"epoch_{epoch + 1}",
+                        epoch + 1,
+                        step + 1,
+                        row["validation"],
+                    )
                 )
+                model.train()
                 run_path.write_text(
                     json.dumps(run_record, indent=2, allow_nan=False) + "\n"
                 )
         progress.set_description_str("Exporting")
-        export = export_student(model, checkpoint, output)
+        final_checkpoint = _export_checkpoint(
+            model, checkpoint, output, epochs, steps, final_validation_metrics
+        )
+        export = final_checkpoint["path"]
         run_record["checkpoint"] = {
-            "path": str(export),
+            "path": export,
             "selection": (
                 f"final_after_{epochs}_epochs"
                 if options.max_steps is None
                 else f"final_after_{steps}_steps"
             ),
         }
-        run_record["checkpoints"].append(
-            {
-                "epoch": epochs,
-                "step": steps,
-                "path": str(export),
-                "validation": final_validation_metrics,
-            }
-        )
+        run_record["checkpoints"].append(final_checkpoint)
         run_record["results"] = {
             "training": {
                 "steps": steps,
