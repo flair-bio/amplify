@@ -122,7 +122,12 @@ class DatasetWorkspaceConfig(BaseModel):
     default_task_type: str | None = None  # dataset default evaluation method
     target_type: Literal["categorical", "continuous"]
     label_format: Literal[
-        "scalar", "per_token", "multilabel", "contact_pairs", "consensus_profile"
+        "scalar",
+        "per_token",
+        "multilabel",
+        "contact_pairs",
+        "consensus_profile",
+        "retrieval_labels",
     ]
     num_labels: int | None = (
         None  # number of classes for *_classification tasks; unused (forced to 1) for sequence_regression
@@ -930,6 +935,13 @@ class LayerwiseConfig(BaseModel):
         return layers
 
 
+class RetrievalConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    k: PositiveInt | None = None
+    identity: float | None = Field(default=None, ge=0, le=1)
+
+
 class StepsConfig(BaseModel):
     """Composition of all pipeline step configs."""
 
@@ -941,6 +953,7 @@ class StepsConfig(BaseModel):
     tune: TuneConfig = Field(default_factory=TuneConfig)
     predict: PredictConfig = Field(default_factory=PredictConfig)
     score: ScoreConfig = Field(default_factory=ScoreConfig)
+    retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
 
 
 class EvaluationConfig(BaseModel):

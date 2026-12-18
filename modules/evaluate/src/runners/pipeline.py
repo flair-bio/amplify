@@ -21,6 +21,10 @@ from modules.evaluate.src.runners.contact import run_contact_evaluation
 from modules.evaluate.src.runners.flat_evaluation import run_flat_evaluation
 from modules.evaluate.src.runners.runtime import Runtime
 from modules.evaluate.src.tasks.contact_prediction import validate_pipeline
+from modules.evaluate.src.tasks.retrieval_protocol import (
+    RETRIEVAL_TASKS,
+    validate_retrieval_pipeline,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +44,7 @@ def run_evaluation(
         config.workspace, variant=config.variant, seed=config.seed
     )
     is_contact = workspace.task_type == "contact_prediction"
+    is_retrieval = workspace.task_type in RETRIEVAL_TASKS
 
     if is_contact:
         validate_pipeline(
@@ -48,6 +53,11 @@ def run_evaluation(
             num_processes=accelerator.num_processes,
         )
         runner = run_contact_evaluation
+    elif is_retrieval:
+        validate_retrieval_pipeline(num_processes=accelerator.num_processes)
+        from modules.evaluate.src.runners.retrieval import run_retrieval_evaluation
+
+        runner = run_retrieval_evaluation
     else:
         runner = run_flat_evaluation
 
