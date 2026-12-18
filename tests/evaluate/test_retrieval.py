@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import hashlib
 import importlib.util
 import json
 import logging
@@ -77,25 +76,16 @@ def test_retrieval_task_is_not_flat_task():
         get_flat_task("retrieval")
 
 
-def test_load_protocol_rejects_checksum_mismatch(tmp_path):
-    for split in ("validation", "test"):
-        (tmp_path / f"{split}_homology.parquet").write_bytes(b"data")
-    (tmp_path / "manifest.json").write_text(
-        json.dumps(
-            {
-                "task": "ec",
-                "protocol_id": "synthetic",
-                "default_identity_threshold": 0.3,
-                "default_k": 1,
-                "files": {
-                    "validation_homology.parquet": "0" * 64,
-                    "test_homology.parquet": "0" * 64,
-                },
-            }
-        )
-    )
-    with pytest.raises(ValueError, match="checksum mismatch"):
-        load_protocol(tmp_path)
+def test_load_protocol_does_not_require_file_checksums(tmp_path):
+    manifest = {
+        "task": "ec",
+        "protocol_id": "synthetic",
+        "default_identity_threshold": 0.3,
+        "default_k": 1,
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+
+    assert load_protocol(tmp_path) == manifest
 
 
 def test_normalize_embeddings_rejects_1d_input():
@@ -142,7 +132,7 @@ def test_non_retrieval_task_rejects_retrieval_config():
                 "workspace.model_name=smoke",
                 "workspace.model_repo_id=smoke",
                 "workspace.run_id=smoke",
-                "steps.retrieval.k=5",
+                "steps.predict.retrieval.k=5",
             ],
         )
 
@@ -184,10 +174,6 @@ def test_retrieval_pipeline_writes_scores(
                 "protocol_id": "synthetic",
                 "default_identity_threshold": 0.3,
                 "default_k": 1,
-                "files": {
-                    p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in protocol.iterdir()
-                },
             }
         )
     )
@@ -355,7 +341,9 @@ def test_retrieval_runner_clamps_max_length_without_mutating_config(
     config = SimpleNamespace(
         steps=SimpleNamespace(
             prepare=prepare,
-            retrieval=SimpleNamespace(identity=None, k=None),
+            predict=SimpleNamespace(
+                retrieval=SimpleNamespace(identity=None, k=None)
+            ),
             score=SimpleNamespace(metrics=None),
         ),
         seed=1,

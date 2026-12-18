@@ -696,11 +696,19 @@ class TuneConfig(BaseModel):
     )
 
 
+class RetrievalConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    k: PositiveInt | None = None
+    identity: float | None = Field(default=None, ge=0, le=1)
+
+
 class PredictConfig(BaseModel):
     """Config. for the predict step in evaluation."""
 
     model_config = ConfigDict(extra="forbid")
 
+    retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     test_subsets: TestSubsets = Field(
         default_factory=dict,
         description="Named test-only subsets, matched by column equality before inference.",
@@ -935,13 +943,6 @@ class LayerwiseConfig(BaseModel):
         return layers
 
 
-class RetrievalConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    k: PositiveInt | None = None
-    identity: float | None = Field(default=None, ge=0, le=1)
-
-
 class StepsConfig(BaseModel):
     """Composition of all pipeline step configs."""
 
@@ -953,7 +954,6 @@ class StepsConfig(BaseModel):
     tune: TuneConfig = Field(default_factory=TuneConfig)
     predict: PredictConfig = Field(default_factory=PredictConfig)
     score: ScoreConfig = Field(default_factory=ScoreConfig)
-    retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
 
 
 class EvaluationConfig(BaseModel):

@@ -96,13 +96,16 @@ def validate_cross_step_dependencies(config: EvaluationConfig) -> EvaluationConf
             "tune.hyperparameter_search.group_column is supported for "
             "sequence_regression only."
         )
+    if config.workspace.task_type != "retrieval" and (
+        steps.predict.retrieval.k is not None
+        or steps.predict.retrieval.identity is not None
+    ):
+        raise ValueError(
+            "steps.predict.retrieval settings are supported for retrieval tasks only."
+        )
     if task.fixed_protocol:
         task.validate_config(config)
         return config
-    if steps.retrieval.k is not None or steps.retrieval.identity is not None:
-        raise ValueError(
-            "steps.retrieval settings are supported for retrieval tasks only."
-        )
     steps.tune.head.validate_task(config.workspace.task_type)
     if steps.layerwise.enabled:
         # The dedicated trainer compares frozen representations with linear

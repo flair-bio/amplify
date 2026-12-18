@@ -355,8 +355,9 @@ uv run python -m modules.evaluate.src.run_evaluate \
 
 Retrieval runs require **one process** and protocol sidecar files (homology
 tables and scoring inputs) resolved alongside the dataset. Override `k` or the
-sequence-identity cutoff via `steps.retrieval.k` and `steps.retrieval.identity`
-within the values supported by the dataset's `protocol.json`. Generic HPO,
+sequence-identity cutoff via `steps.predict.retrieval.k` and
+`steps.predict.retrieval.identity` within the values supported by the dataset's
+`protocol.json`. Generic HPO,
 refitting, controls, and bootstrap are rejected by the fixed protocol.
 
 ### Layerwise linear probes

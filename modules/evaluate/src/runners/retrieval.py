@@ -315,10 +315,10 @@ def run_retrieval_evaluation(
         raise ValueError(
             f"Retrieval protocol '{protocol}' reports fixed metrics {sorted(expected_metrics)}"
         )
-    identity = config.steps.retrieval.identity
+    identity = config.steps.predict.retrieval.identity
     if identity is None:
         identity = manifest["default_identity_threshold"]
-    k = config.steps.retrieval.k or manifest["default_k"]
+    k = config.steps.predict.retrieval.k or manifest["default_k"]
     if "supported_ks" in manifest and k not in manifest["supported_ks"]:
         raise ValueError(
             f"Unsupported retrieval k={k}; choose from {manifest['supported_ks']}"

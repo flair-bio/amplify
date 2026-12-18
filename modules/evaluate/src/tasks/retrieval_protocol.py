@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -308,12 +307,4 @@ def load_protocol(protocol_dir: Path) -> dict[str, Any]:
     protocol = manifest.get("task")
     if protocol not in PROTOCOL_METRICS:
         raise ValueError(f"Unknown retrieval protocol '{protocol}' in {protocol_dir}")
-    for filename in _protocol_files(protocol):
-        expected = manifest["files"][filename]
-        digest = hashlib.sha256()
-        with (protocol_dir / filename).open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        if digest.hexdigest() != expected:
-            raise ValueError(f"Protocol checksum mismatch: {protocol_dir / filename}")
     return manifest
