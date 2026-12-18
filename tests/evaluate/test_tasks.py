@@ -110,7 +110,9 @@ def _calibration_label_rows(batch_size: int, seq_len: int) -> list[list[float]]:
 
 
 @pytest.fixture(
-    params=[name for name in available_tasks() if name != "contact_prediction"]
+    params=[
+        name for name in available_tasks() if isinstance(get_task(name), FlatTask)
+    ]
 )
 def task(request) -> FlatTask:
     return get_task(request.param)

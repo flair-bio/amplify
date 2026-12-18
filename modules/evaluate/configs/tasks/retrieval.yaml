@@ -1,0 +1,33 @@
+tf32: false
+
+workspace:
+  task_type: retrieval
+
+steps:
+  mode: evaluate_as_is
+  tune:
+    hyperparameter_search:
+      enabled: false
+    refit_on_train_validation: false
+  prepare:
+    max_length: 2048
+    split:
+      name: default
+      train: gallery
+      validation: validation
+      test: test
+    packed: false
+    random_truncate_by_split:
+      train: false
+      validation: false
+      test: false
+    embedding_cache:
+      enabled: true
+      pooling: mean
+      normalize_before_pooling: false
+      dtype: float32
+  predict:
+    controls: []
+    baselines: []
+  score:
+    bootstrap_enabled: false
