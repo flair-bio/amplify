@@ -221,7 +221,11 @@ def train():
             "student": {"checkpoint": str(checkpoint), "trust_remote_code": True},
             "dataset": {"path": str(root / "data")},
             "output_dir": str(output),
-            "alignment": {"pool_proteins": 32},
+            "alignment": {
+                "loss": "siglip",
+                "pool_proteins": 32,
+                "initial_bias": -2.0,
+            },
             # Latent-only: exercises the skipped masked forward through the runner.
             "mlm": {"loss_weight": 0.0},
             "lora": {"enabled": True, "rank": 2},
@@ -231,6 +235,7 @@ def train():
                 "batch_size": 32,
                 "microbatch_size": 16,
                 "max_steps": 3,
+                "checkpoint_steps": [1, 2, 3],
             },
         }
     )
@@ -302,7 +307,7 @@ def train():
         assert FakeTeacher.calls > 0
     assert run_record["status"] == "completed"
     expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
-    steps_per_epoch = 64 // config.training.batch_size
+    steps_per_epoch = -(-64 // config.training.batch_size)
     steps = config.training.max_steps or config.training.epochs * steps_per_epoch
     epochs = -(-steps // steps_per_epoch)
     assert run_record["results"]["training"]["steps"] == steps
@@ -312,10 +317,7 @@ def train():
         if config.training.max_steps
         else f"final_after_{epochs}_epochs"
     )
-    assert (
-        run_record["results"]["training"]["dropped_proteins_per_epoch"]
-        == 64 % config.training.batch_size
-    )
+    assert run_record["results"]["training"]["dropped_proteins_per_epoch"] == 0
     assert run_record["results"]["training"]["proteins"] == 64
     if sys.argv[3] == "backbone":
         assert (
@@ -344,38 +346,115 @@ def train():
     assert run_record["results"]["validation"]["mlm"] > 0
     assert run_record["checkpoint"]["path"] == str(output / "amplify")
     assert json.loads((output / "run.json").read_text()) == run_record
+    expected_steps = [
+        *[step for step in config.training.checkpoint_steps if step <= steps],
+        steps,
+    ]
     assert {path.name for path in output.iterdir()} == {
         "amplify",
         "run.json",
-        *(f"epoch_{epoch}" for epoch in range(1, epochs)),
+        "training_state.pt",
+        "record_trace.jsonl",
+        "step_1",
+        "step_2",
+        "step_3",
     }
-    assert [entry["epoch"] for entry in run_record["checkpoints"]] == list(
-        range(1, epochs + 1)
+    assert [item["step"] for item in run_record["checkpoints"]] == expected_steps
+    assert all((output / f"step_{step}" / "amplify").is_dir() for step in (1, 2, 3))
+    assert all(
+        (output / f"step_{step}" / "training_state.pt").is_file() for step in (1, 2, 3)
     )
+    assert run_record["results"]["training"]["verified_passes"][0] == {
+        "epoch": 1,
+        "records": 64,
+        "unique_records": 64,
+    }
+
+    if sys.argv[3] == "split":
+        from unittest.mock import patch
+
+        from modules.post_train.src.runners.latent_alignment import run
+
+        baseline = torch.load(output / "training_state.pt", weights_only=False)
+        resume_output = root / "resumed_output"
+        partial = config.model_copy(
+            update={
+                "output_dir": resume_output,
+                "training": config.training.model_copy(update={"max_steps": 1}),
+            }
+        )
+        run(partial)
+        resumed_config = partial.model_copy(
+            update={
+                "training": partial.training.model_copy(update={"max_steps": 3}),
+                "resume_from": resume_output / "step_1" / "training_state.pt",
+            }
+        )
+        with patch.object(torch, "load", wraps=torch.load) as load_spy:
+            run(resumed_config)
+        resume_load = next(
+            call
+            for call in load_spy.call_args_list
+            if call.args and call.args[0] == resumed_config.resume_from
+        )
+        assert resume_load.kwargs["map_location"] == "cpu"
+        resumed = torch.load(resume_output / "training_state.pt", weights_only=False)
+        assert baseline["step"] == resumed["step"] == 3
+        for name, value in baseline["model"].items():
+            assert torch.equal(value, resumed["model"][name]), name
+        assert any("logit_bias" in name for name in baseline["model"])
+        assert any("lora_" in name for name in baseline["model"])
+        assert (
+            baseline["optimizer"]["param_groups"]
+            == resumed["optimizer"]["param_groups"]
+        )
+        for parameter, values in baseline["optimizer"]["state"].items():
+            for name, value in values.items():
+                assert torch.equal(
+                    value, resumed["optimizer"]["state"][parameter][name]
+                )
+        assert baseline["rng"][0] == resumed["rng"][0]
+        assert baseline["rng"][1][0] == resumed["rng"][1][0]
+        np.testing.assert_array_equal(baseline["rng"][1][1], resumed["rng"][1][1])
+        assert baseline["rng"][1][2:] == resumed["rng"][1][2:]
+        assert torch.equal(baseline["rng"][2], resumed["rng"][2])
+        assert torch.equal(baseline["stream"]["order"], resumed["stream"]["order"])
+        assert baseline["stream"]["position"] == resumed["stream"]["position"]
+        assert (output / "record_trace.jsonl").read_bytes() == (
+            resume_output / "record_trace.jsonl"
+        ).read_bytes()
+    assert [entry["step"] for entry in run_record["checkpoints"]] == expected_steps
     assert run_record["checkpoints"][-1]["path"] == str(output / "amplify")
     assert run_record["checkpoints"][-1]["step"] == steps
     # The last update is validated even when it falls mid-epoch.
-    assert (
-        run_record["checkpoints"][-1]["validation"]
-        != run_record["checkpoints"][-2]["validation"]
-    )
+    if run_record["checkpoints"][-1]["step"] == run_record["checkpoints"][-2]["step"]:
+        assert (
+            run_record["checkpoints"][-1]["validation"]
+            == run_record["checkpoints"][-2]["validation"]
+        )
+    else:
+        assert (
+            run_record["checkpoints"][-1]["validation"]
+            != run_record["checkpoints"][-2]["validation"]
+        )
     for entry in run_record["checkpoints"][:-1]:
         assert (Path(entry["path"]) / expected_source).is_file()
         assert "latent" in entry["validation"]
     assert (output / "amplify" / expected_source).is_file()
     assert not (output / "amplify/unrelated.py").exists()
     if sys.argv[3] == "single":
-        assert [call.kwargs["step"] for call in tracker.log.call_args_list] == [0, 1, 2]
-        assert (
-            tracker.log.call_args_list[-1].args[0]["train/total"]
-            == (run_record["results"]["training"]["metrics"]["total"])
+        assert [call.kwargs["step"] for call in tracker.log.call_args_list] == [
+            0,
+            *range(1, steps + 1),
+        ]
+        assert tracker.log.call_args_list[-1].args[0]["train/total"] == (
+            run_record["results"]["training"]["metrics"]["total"]
         )
         # Effective temperature (InfoNCE here, so no SigLIP bias is logged).
         assert 0 < tracker.log.call_args_list[-1].args[0]["train/temperature"] <= 2.0
         assert "train/logit_bias" not in tracker.log.call_args_list[-1].args[0]
-        assert (
-            tracker.log.call_args_list[-1].args[0]["validation/mlm"]
-            == (run_record["results"]["validation"]["mlm"])
+        assert tracker.log.call_args_list[-1].args[0]["validation/mlm"] == (
+            run_record["results"]["validation"]["mlm"]
         )
         tracker.finish.assert_called_once_with(exit_code=0)
     try:

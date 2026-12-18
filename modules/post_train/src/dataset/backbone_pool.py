@@ -5,7 +5,6 @@ from __future__ import annotations
 import random
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +24,78 @@ class BackboneRecord:
     sequence: str
     coordinates: NDArray[np.float32]
     source: str = "atlas"
+
+
+class _BackboneTrainingStream(Iterator[BackboneRecord]):
+    def __init__(
+        self,
+        pool: BackbonePool,
+        seed: int,
+        buffer_size: int,
+        state: dict[str, Any] | None = None,
+    ) -> None:
+        if buffer_size < 1:
+            raise ValueError("Shuffle buffer size must be positive.")
+        self.pool = pool
+        self.buffer_size = buffer_size
+        if state is None:
+            self.rng = random.Random(seed)
+            self.files = pool.files["train"].copy()
+            self.rng.shuffle(self.files)
+            self.cursor = {"file": 0, "row_group": 0, "row": 0}
+            self.buffer: list[BackboneRecord] = []
+            self.position = 0
+            self.initialized = False
+        else:
+            self.rng = random.Random()
+            self.rng.setstate(state["rng"])
+            self.files = list(state["files"])
+            self.cursor = dict(state["cursor"])
+            self.buffer = list(state["buffer"])
+            self.position = int(state["position"])
+            self.initialized = True
+            if (
+                sorted(self.files) != sorted(pool.files["train"])
+                or self.position < 0
+                or len(self.buffer) > buffer_size
+            ):
+                raise ValueError("Invalid backbone stream state.")
+        self.source = pool._records_from(self.files, self.cursor)
+
+    def __iter__(self) -> _BackboneTrainingStream:
+        return self
+
+    def __next__(self) -> BackboneRecord:
+        if not self.initialized:
+            while len(self.buffer) < self.buffer_size:
+                try:
+                    self.buffer.append(next(self.source))
+                except StopIteration:
+                    break
+            self.initialized = True
+        if not self.buffer:
+            raise StopIteration
+        index = self.rng.randrange(len(self.buffer))
+        record = self.buffer[index]
+        try:
+            self.buffer[index] = next(self.source)
+        except StopIteration:
+            self.buffer.pop(index)
+        self.position += 1
+        return record
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "backbone_pool",
+            "rng": self.rng.getstate(),
+            "files": self.files,
+            "cursor": dict(self.cursor),
+            "buffer": self.buffer,
+            "position": self.position,
+        }
+
+    def close(self) -> None:
+        self.source.close()
 
 
 def _record(row: dict[str, Any]) -> BackboneRecord:
@@ -147,6 +218,67 @@ class BackbonePool:
         finally:
             batches.close()
 
+    def _records_from(
+        self, files: list[str], cursor: dict[str, int]
+    ) -> Generator[BackboneRecord, None, None]:
+        for file_index in range(cursor["file"], len(files)):
+            path = files[file_index]
+            with (
+                self.fs.open(path, "rb") if self.fs is not None else open(path, "rb")
+            ) as stream:
+                parquet = pq.ParquetFile(stream)
+                try:
+                    first_group = (
+                        cursor["row_group"] if file_index == cursor["file"] else 0
+                    )
+                    for row_group in range(first_group, parquet.num_row_groups):
+                        group_rows = parquet.metadata.row_group(row_group).num_rows
+                        start_row = (
+                            cursor["row"]
+                            if file_index == cursor["file"]
+                            and row_group == cursor["row_group"]
+                            else 0
+                        )
+                        if start_row > group_rows:
+                            raise ValueError("Invalid backbone stream row position.")
+                        row_index = 0
+                        for batch in parquet.iter_batches(
+                            batch_size=128,
+                            row_groups=[row_group],
+                            columns=[*ROW_COLUMNS, *self.quality_filters],
+                            use_threads=False,
+                        ):
+                            for row in batch.to_pylist():
+                                row_index += 1
+                                if row_index <= start_row:
+                                    continue
+                                if row_index == group_rows:
+                                    next_group = row_group + 1
+                                    next_file = file_index
+                                    if next_group == parquet.num_row_groups:
+                                        next_file += 1
+                                        next_group = 0
+                                    cursor.update(
+                                        file=next_file,
+                                        row_group=next_group,
+                                        row=0,
+                                    )
+                                else:
+                                    cursor.update(
+                                        file=file_index,
+                                        row_group=row_group,
+                                        row=row_index,
+                                    )
+                                if self._eligible(row):
+                                    yield _record(row)
+                        if row_index != group_rows:
+                            raise ValueError(
+                                "Backbone stream stopped within a row group."
+                            )
+                    cursor.update(file=file_index + 1, row_group=0, row=0)
+                finally:
+                    parquet.close()
+
     def _eligible(self, row: dict[str, Any]) -> bool:
         for name, threshold in self.quality_filters.items():
             value = row[name]
@@ -155,21 +287,12 @@ class BackbonePool:
         return True
 
     def training_records(self, seed: int, buffer_size: int) -> Iterator[BackboneRecord]:
-        rng = random.Random(seed)
-        files = self.files["train"].copy()
-        rng.shuffle(files)
-        rows = self._rows(files, [*ROW_COLUMNS, *self.quality_filters])
-        eligible = filter(self._eligible, rows)
-        try:
-            buffer = list(islice(eligible, buffer_size))
-            while buffer:
-                index = rng.randrange(len(buffer))
-                row = buffer[index]
-                replacement = next(eligible, None)
-                if replacement is None:
-                    buffer.pop(index)
-                else:
-                    buffer[index] = replacement
-                yield _record(row)
-        finally:
-            rows.close()
+        yield from self.training_stream(seed, buffer_size)
+
+    def training_stream(
+        self,
+        seed: int,
+        buffer_size: int,
+        state: dict[str, Any] | None = None,
+    ) -> _BackboneTrainingStream:
+        return _BackboneTrainingStream(self, seed, buffer_size, state)

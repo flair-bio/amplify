@@ -70,13 +70,8 @@ def cached_backward(
     RNG order matches a dense pass running every clean (alignment) forward, then
     every masked (MLM) forward. The masked forward is skipped when mlm_weight is 0.
     """
-    if (
-        pool_microbatches < 1
-        or anchor_chunk_size < 1
-        or not batches
-        or len(batches) % pool_microbatches
-    ):
-        raise ValueError("Require complete contrastive pools and positive chunk sizes.")
+    if pool_microbatches < 1 or anchor_chunk_size < 1 or not batches:
+        raise ValueError("Require batches and positive contrastive chunk sizes.")
     device = batches[0]["input_ids"].device
     use_mlm = mlm_weight > 0
     states, sequence_parts, structure_parts, sizes = [], [], [], []
@@ -99,7 +94,8 @@ def cached_backward(
     total_residues = sum(sizes)
     latent_value, mlm_value, offset = 0.0, 0.0, 0
     for begin in range(0, len(batches), pool_microbatches):
-        pool_size = sum(sizes[begin : begin + pool_microbatches])
+        pool_end = min(begin + pool_microbatches, len(batches))
+        pool_size = sum(sizes[begin:pool_end])
         if pool_size < 2:
             raise ValueError("A contrastive pool needs at least two residues.")
         for start in range(0, pool_size, anchor_chunk_size):

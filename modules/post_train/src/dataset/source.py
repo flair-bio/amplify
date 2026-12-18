@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,56 @@ class DataSource:
             assert self.prepared is not None
             for index in torch.randperm(len(self.prepared.train), generator=generator):
                 yield self.prepared.train[int(index)]
+
+    def training_stream(
+        self,
+        seed: int,
+        buffer_size: int,
+        generator: torch.Generator,
+        state: dict[str, Any] | None = None,
+    ) -> Iterator[Record | BackboneRecord]:
+        if self.pool is not None:
+            return self.pool.training_stream(seed, buffer_size, state)
+        assert self.prepared is not None
+        if state is None:
+            order = torch.randperm(len(self.prepared.train), generator=generator)
+            position = 0
+        else:
+            if state.get("kind") != "prepared":
+                raise ValueError("Training stream state does not match the dataset.")
+            order = state["order"]
+            position = int(state["position"])
+            if (
+                not isinstance(order, torch.Tensor)
+                or order.shape != (len(self.prepared.train),)
+                or not 0 <= position <= len(order)
+            ):
+                raise ValueError("Invalid prepared training-stream state.")
+
+        class PreparedStream(Iterator[Record]):
+            @property
+            def position(self) -> int:
+                return position
+
+            def __iter__(self) -> PreparedStream:
+                return self
+
+            def __next__(self) -> Record:
+                nonlocal position
+                if position >= len(order):
+                    raise StopIteration
+                row = self_records[int(order[position])]
+                position += 1
+                return row
+
+            def state_dict(self) -> dict[str, Any]:
+                return {"kind": "prepared", "order": order, "position": position}
+
+            def close(self) -> None:
+                return None
+
+        self_records = self.prepared.train
+        return PreparedStream()
 
 
 def load_data_source(config: DatasetConfig) -> DataSource:

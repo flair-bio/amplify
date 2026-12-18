@@ -1,4 +1,4 @@
-"""Strict, fresh-run-only post-training configuration."""
+"""Strict post-training configuration, including resumable-run settings."""
 
 from __future__ import annotations
 
@@ -118,6 +118,8 @@ class TrainingConfig(BaseModel):
     device: str = "auto"
     epochs: int = Field(1, gt=0)
     max_steps: int | None = Field(None, gt=0)
+    checkpoint_steps: list[int] = Field(default_factory=list)
+    trace_records: bool = True
     shuffle_buffer_size: int = Field(1024, gt=0)
     batch_size: int = Field(256, gt=0)
     microbatch_size: int = Field(32, gt=0)
@@ -133,6 +135,12 @@ class TrainingConfig(BaseModel):
     def validate_device(self) -> TrainingConfig:
         if not re.fullmatch(r"auto|cpu|cuda(?::[0-9]+)?", self.device):
             raise ValueError("Use auto, one CUDA device, or CPU for bounded checks.")
+        if any(
+            step < 1 for step in self.checkpoint_steps
+        ) or self.checkpoint_steps != sorted(set(self.checkpoint_steps)):
+            raise ValueError(
+                "checkpoint_steps must be unique, positive and increasing."
+            )
         return self
 
 
@@ -141,6 +149,9 @@ class PostTrainingConfig(BaseModel):
 
     method: Literal["latent_alignment"] = "latent_alignment"
     seed: int = Field(42, ge=0, lt=2**32)
+    training_seed: int | None = Field(None, ge=0, lt=2**32)
+    sampling_seed: int | None = Field(None, ge=0, lt=2**32)
+    resume_from: Path | None = None
     student: StudentConfig
     dataset: DatasetConfig
     output_dir: Path

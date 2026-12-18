@@ -140,11 +140,32 @@ Set `mlm.loss_weight=0` for **latent-only** training, which skips the MLM
 forward and roughly halves the compute per update.
 
 Training runs for `training.epochs` passes over the training split (default 1),
-reshuffled each epoch; proteins that do not fill a last batch are skipped for
-that epoch. To train for a fixed number of updates instead (for example a short
-run to limit overfitting), set `training.max_steps`, which overrides
-`training.epochs`. The student is exported after every epoch and at the end of
-training.
+reshuffled each epoch. The last batch may be smaller than
+`training.batch_size`; its records and partial contrastive pool are included.
+To train for a fixed number of updates, set `training.max_steps`, which
+overrides `training.epochs`.
+
+Set `training.checkpoint_steps` to export evaluable student checkpoints at
+optimizer updates during one continuous run. Each `step_<N>` directory
+contains `amplify/` and a resumable `training_state.pt`. The root `amplify/`
+remains the final student export, with a matching `training_state.pt`.
+`record_trace.jsonl` records `[optimizer_step, position_in_batch, record_id]`
+for every draw; complete passes verify draw count and unique ID coverage.
+`training_seed` and `sampling_seed` can be set independently; when omitted,
+both inherit `seed`.
+
+To continue from any resumable state, keep the same output directory and all
+settings except the run horizon, then set `resume_from` to the state file (or
+its containing checkpoint directory). For example:
+
+```bash
+resume_from=/path/to/run/step_150/training_state.pt \
+training.max_steps=1000
+```
+
+The state includes the student and LoRA parameters, projections,
+temperature/bias, AdamW state, RNG state and data-stream position. Restoring
+does not repeat optimizer updates or add already-consumed records to the trace.
 
 To fine-tune with **LoRA** instead of updating the whole student, set
 `lora.enabled=true`. The student is frozen and low-rank adapters are trained on
@@ -176,8 +197,9 @@ The supplied YAML uses:
 
 | Setting | Value | Meaning |
 | --- | --- | --- |
-| `training.epochs` | 1 | Passes over the training split; the student is exported after each |
+| `training.epochs` | 1 | Passes over the training split, including a partial final batch |
 | `training.max_steps` | `null` | Number of updates; overrides `training.epochs` when set |
+| `training.checkpoint_steps` | `[]` | Optimizer steps for intermediate student and resumable-state exports |
 | `training.batch_size` | 256 | Proteins contributing to one optimizer update |
 | `alignment.pool_proteins` | 256 | Proteins sharing contrastive negatives; one pool per update |
 | `training.microbatch_size` | 32 | Proteins processed in each model forward |
@@ -299,14 +321,18 @@ independence: audit homology and downstream benchmark overlap separately.
 
 ```text
 <output_dir>/
-  epoch_1/amplify/     # Export after epoch 1 (only if training continues past it)
+  step_150/amplify/    # Optional evaluable export at an optimizer step
+  step_150/training_state.pt
+  record_trace.jsonl   # Draw order and record IDs
+  training_state.pt    # Final resumable state
   ...
   epoch_<N-1>/amplify/
   amplify/             # Final export, after the last update
+  training_state.pt    # Final resumable state
   run.json             # Resolved settings, provenance, metrics and exports
 ```
 
-Pass **`<output_dir>/amplify`** (or any `epoch_<k>/amplify`) to downstream evaluation
+Pass **`<output_dir>/amplify`** (or any `step_<k>/amplify`) to downstream evaluation
 as the model checkpoint. `run.json` lists every export under `checkpoints`, with its
 epoch, update step and validation metrics.
 It does not need the original student directory or structure embeddings. Load

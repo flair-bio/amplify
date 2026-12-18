@@ -74,6 +74,19 @@ def test_stream_filter_shuffle_and_collation(release, vocabulary):
     assert not (root / "records.parquet").exists()
 
 
+def test_buffered_stream_restores_without_replaying_draws(release):
+    root, _ = release
+    pool = BackbonePool(DatasetConfig(kind="backbone_pool", path=str(root)))
+    complete = list(pool.training_stream(seed=23, buffer_size=1))
+    interrupted = pool.training_stream(seed=23, buffer_size=1)
+    prefix = [next(interrupted) for _ in range(2)]
+    state = interrupted.state_dict()
+    assert state["cursor"]["row"] == 3
+    resumed = pool.training_stream(seed=23, buffer_size=1, state=state)
+    assert [row.id for row in prefix] == [row.id for row in complete[:2]]
+    assert [row.id for row in resumed] == [row.id for row in complete[2:]]
+
+
 def test_reject_empty_selection_and_bad_coordinates(release):
     root, _ = release
     with pytest.raises(ValueError, match="No training proteins"):
