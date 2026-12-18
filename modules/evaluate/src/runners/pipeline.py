@@ -22,7 +22,7 @@ from modules.evaluate.src.runners.flat_evaluation import run_flat_evaluation
 from modules.evaluate.src.runners.retrieval import run_retrieval_evaluation
 from modules.evaluate.src.runners.runtime import Runtime
 from modules.evaluate.src.tasks.contact_prediction import validate_pipeline
-from modules.evaluate.src.tasks.retrieval_protocol import validate_retrieval_pipeline
+from modules.evaluate.src.tasks.retrieval import validate_retrieval_pipeline
 
 logger = logging.getLogger(__name__)
 

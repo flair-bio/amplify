@@ -1,19 +1,12 @@
-"""Fixed-protocol GO nearest-neighbor retrieval and CAFA5 Fmax."""
+"""EC accuracy and GO Fmax for the fixed retrieval protocols."""
 
 from __future__ import annotations
 
-import gzip
 import heapq
-import json
-from collections.abc import Iterable, Iterator
-from functools import cache
-from pathlib import Path
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
-import torch
-
-from modules.evaluate.src.tasks.retrieval_protocol import excluded_targets, rank_cosine
 
 GO_ASPECTS = {
     "biological_process": "fmax_bp",
@@ -23,93 +16,20 @@ GO_ASPECTS = {
 THRESHOLDS = np.arange(0.01, 1.0, 0.01)
 
 
-def load_scoring_inputs(path: str | Path) -> dict[str, Any]:
-    with gzip.open(path, "rt", encoding="utf-8") as handle:
-        inputs = json.load(handle)
-    if inputs.get("version") != 1 or "aspects" not in inputs:
-        raise ValueError(f"Invalid GO scoring inputs in {path}")
-    return inputs
-
-
-@torch.no_grad()
-def go_predictions(
-    vectors: torch.Tensor,
-    query_ids: list[str],
-    query_rows: np.ndarray,
-    gallery_rows: np.ndarray,
-    gallery_labels: list[list[str]],
-    homology: tuple[np.ndarray, np.ndarray, np.ndarray],
-    scoring_inputs: dict[str, Any],
-    *,
-    k: int = 3,
-    identity: float = 0.3,
-) -> Iterator[tuple[str, str, float]]:
-    # GO protocol filters homologous neighbours after top-1000 ranking.
-    batches = rank_cosine(vectors, query_rows, gallery_rows)
-    parents_by_aspect = {
-        namespace: data["parents"]
-        for namespace, data in scoring_inputs["aspects"].items()
+def ec_accuracy(
+    predictions: Iterable[tuple[str | None, bool | None]],
+) -> dict[str, Any]:
+    correct = [value for _, value in predictions if value is not None]
+    return {
+        "accuracy": float(np.mean(correct, dtype=np.float32)) if correct else None,
+        "scored_queries": len(correct),
     }
-    terms = {}
-    for namespace, data in scoring_inputs["aspects"].items():
-        for index, term in enumerate(data["terms"]):
-            terms[term] = (namespace, index)
-        for alias, indices in data["aliases"].items():
-            if len(indices) == 1:
-                terms[alias] = (namespace, indices[0])
-    annotations = [
-        [terms[term] for term in labels if term in terms] for labels in gallery_labels
-    ]
-
-    @cache
-    def ancestors(namespace: str, term_index: int) -> frozenset[int]:
-        parents = set(parents_by_aspect[namespace][term_index])
-        expanded: set[int] = set(parents)
-        for parent in parents:
-            expanded.update(ancestors(namespace, parent))
-        return frozenset(expanded)
-
-    query = 0
-    for indices, distances in batches:
-        reliability = (0.5 / (0.5 + distances)).numpy()
-        for neighbours, scores in zip(indices, reliability, strict=True):
-            excluded = excluded_targets(homology, query, identity)
-            positions = np.flatnonzero(
-                (neighbours >= 0) & ~np.isin(neighbours, excluded)
-            )[:k]
-            if len(positions) < k:
-                raise ValueError(
-                    f"Too few retained GO neighbours for {query_ids[query]}"
-                )
-            totals: dict[tuple[str, int], float] = {}
-            for position in positions:
-                neighbour = int(neighbours[position])
-                for term in annotations[neighbour]:
-                    totals[term] = totals.get(term, 0.0) + float(scores[position])
-            predictions = {
-                term: round(score / len(positions), 2) for term, score in totals.items()
-            }
-            positive = {term for term, score in predictions.items() if score > 0}
-            parents = {
-                (namespace, parent)
-                for namespace, index in positive
-                for parent in ancestors(namespace, index)
-            }
-            specific = positive - parents
-            for namespace, index in sorted(
-                specific, key=lambda x: scoring_inputs["aspects"][x[0]]["terms"][x[1]]
-            ):
-                yield (
-                    query_ids[query],
-                    scoring_inputs["aspects"][namespace]["terms"][index],
-                    predictions[(namespace, index)],
-                )
-            query += 1
 
 
 def fill_ancestors(
     scores: dict[int, float], parents: list[list[int]]
 ) -> dict[int, float]:
+    """Propagate scores to GO ancestors without replacing explicit predictions."""
     explicit = set(scores)
     propagated = dict(scores)
     pending = list(scores)
@@ -130,6 +50,7 @@ def score_curves(
     aspects: dict[str, Any],
     split: str,
 ) -> dict[str, dict[str, Any]]:
+    """Calculate protein-centric precision and recall at each CAFA threshold."""
     terms: dict[str, tuple[str, tuple[int, ...]]] = {}
     for namespace, data in aspects.items():
         for index, term in enumerate(data["terms"]):
@@ -227,31 +148,3 @@ def score_fmax(
         if covered.any():
             fmax[GO_ASPECTS[namespace]] = float(curve["f"][covered].max())
     return fmax
-
-
-def evaluate_go(
-    vectors: torch.Tensor,
-    query_ids: list[str],
-    query_rows: np.ndarray,
-    gallery_rows: np.ndarray,
-    gallery_labels: list[list[str]],
-    homology: tuple[np.ndarray, np.ndarray, np.ndarray],
-    scoring_inputs: dict[str, Any],
-    *,
-    split: str,
-    k: int = 3,
-    identity: float = 0.3,
-) -> dict[str, float | None]:
-    """Synthetic/entry-point-friendly GO reference scoring."""
-    predictions = go_predictions(
-        vectors,
-        query_ids,
-        query_rows,
-        gallery_rows,
-        gallery_labels,
-        homology,
-        scoring_inputs,
-        k=k,
-        identity=identity,
-    )
-    return score_fmax(predictions, scoring_inputs["aspects"], split)

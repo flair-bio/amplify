@@ -5,8 +5,8 @@ controls, and report scores with optional confidence intervals.
 
 **All evaluations use one entry point:** `modules/evaluate/src/run_evaluate.py`.
 YAML files select the model, dataset, task, and prediction approach. Ordinary
-tasks, contact prediction, shared baselines, and ProteinGym use this same CLI,
-but have different runner functions where their scientific protocols differ.
+tasks, contact prediction, retrieval, shared baselines, and ProteinGym use this
+same CLI, but have different runner functions where their protocols differ.
 
 - [Quick start](#quick-start)
 - [Running and configuring](#running-and-configuring)
@@ -196,12 +196,13 @@ this module consumes the prepared artifacts.
 ### Named benchmark splits
 
 By default, the roles are `train`, `validation`, and `test`. If validation is
-absent, a seeded fraction of training is held out.
+absent, a seeded fraction of training is held out for ordinary tasks.
+Fixed-protocol tasks such as retrieval use their benchmark's provided splits.
 
-`steps.prepare.split.name=stratified` selects `train_stratified`,
-`validation_stratified`, and `test_stratified`. For other naming conventions,
-set `steps.prepare.split.train`, `.validation`, and `.test` explicitly.
-Only select splits actually provided by the dataset.
+For tasks that support custom splits, `steps.prepare.split.name=stratified`
+selects `train_stratified`, `validation_stratified`, and `test_stratified`.
+For other naming conventions, set `steps.prepare.split.train`, `.validation`,
+and `.test` explicitly. Only select splits actually provided by the dataset.
 
 ### Test subsets
 
@@ -338,11 +339,21 @@ Protocol implementations are in [contact fitting](src/trainers/contact.py),
 [contact task semantics](src/tasks/contact_prediction.py), and
 [contact metrics](src/metrics/contact_metrics.py).
 
-### Retrieval (`retrieval_ec` and `retrieval_go` datasets)
+### Retrieval
 
-The `retrieval` task evaluates frozen final-layer mean-pooled embeddings with
-homology-filtered cosine k-NN retrieval on the `retrieval_ec` (`ec_accuracy`)
-and `retrieval_go` (`fmax_bp`, `fmax_cc`, `fmax_mf`) datasets:
+The `retrieval` task uses frozen, final-layer mean-pooled embeddings to transfer
+annotations from nearby proteins using cosine similarity. Two dataset overlays
+select the benchmark and its fixed metrics:
+
+| Dataset overlay | Prediction | Metrics |
+|---|---|---|
+| `retrieval_ec.yaml` | Enzyme Commission (EC) code | `ec_accuracy` |
+| `retrieval_go.yaml` | Gene Ontology (GO) annotations | `fmax_bp`, `fmax_cc`, `fmax_mf` |
+
+The GO scores correspond to biological process, cellular component, and
+molecular function.
+
+For example, run the EC benchmark with:
 
 ```bash
 uv run python -m modules.evaluate.src.run_evaluate \
@@ -353,12 +364,35 @@ uv run python -m modules.evaluate.src.run_evaluate \
     seed=0
 ```
 
-Retrieval runs require **one process** and protocol sidecar files (homology
-tables and scoring inputs) resolved alongside the dataset. Override `k` or the
-sequence-identity cutoff via `steps.predict.retrieval.k` and
-`steps.predict.retrieval.identity` within the values supported by the dataset's
-`protocol.json`. Generic HPO,
-refitting, controls, and bootstrap are rejected by the fixed protocol.
+For GO, replace the dataset overlay with `retrieval_go.yaml` and choose a run ID
+such as `retrieval-go`. Each run evaluates **one split**, `test` by default.
+To evaluate validation instead, add:
+
+```text
+steps.predict.retrieval.split=validation
+workspace.run_id=retrieval-ec-validation
+```
+
+The distinct run ID keeps validation and test results separate. The benchmark's
+`protocol/manifest.json` provides the default neighbor count (`k`) and
+sequence-identity cutoff; they are not tuned automatically. Override them with
+`steps.predict.retrieval.k` and `steps.predict.retrieval.identity`, using values
+supported by the manifest.
+
+The protocols exclude gallery proteins at or above the identity cutoff using
+the provided homology tables. EC also excludes the query itself; GO validation
+holds out all validation queries from its gallery. EC filters before selecting
+the top 1,000 neighbors, while GO filters afterward.
+
+Retrieval requires **one process** and protocol sidecar files alongside the
+dataset: `protocol/manifest.json`, the selected split's homology table, and,
+for GO, `protocol/scoring_inputs.json.gz`. Hub sidecars are downloaded
+automatically. The task overlay configures the fixed protocol; generic HPO,
+refitting, controls, and bootstrap scoring are not supported.
+
+Results include `scores.parquet`, `run_manifest.json`, and, when prediction
+storage is enabled, `<split>_predictions.parquet`. Score names include the split,
+for example `test_ec_accuracy` or `validation_fmax_bp`.
 
 ### Layerwise linear probes
 
@@ -417,8 +451,8 @@ Only applicable files are written. Named subsets replace the root test
 prediction/score files; their checkpoint and manifest remain shared at the run
 root. Subset control predictions are also stored inside the subset directory;
 fitted control checkpoints remain shared. Inference-only runs need not save a
-model. Contact adds structured score tables; layerwise probes use separate
-layer variants.
+model. Contact adds structured score tables; retrieval writes
+`<split>_predictions.parquet`; layerwise probes use separate layer variants.
 
 `workspace.base_path` defaults to `eval`; `workspace.output_dir`, when set,
 overrides that benchmark root. The default probe variant is
@@ -479,8 +513,9 @@ modules/evaluate/
 ├── docs/                # controls, dataset catalog, ProteinGym guide
 └── src/
     ├── run_evaluate.py  # sole CLI
-    ├── config/          # schemas, composition, validation
-    ├── runners/         # runtime setup and flat/contact/baseline orchestration
+    ├── config.py        # configuration schemas
+    ├── config/          # configuration composition
+    ├── runners/         # runtime setup and evaluation orchestration
     ├── dataset/         # loading, tokenization, subsets, feature/data preparation
     ├── model/           # construction, architectures, extraction, prediction
     ├── trainers/        # fitting, selection, training, final refitting
@@ -501,7 +536,7 @@ run_evaluate.main()
   parse_cli() -> load_run_config()
   initialize_runtime()
   run_evaluation()                           runners/pipeline.py
-    select runner; validate contact protocol if applicable
+    select runner; validate fixed protocol if applicable
     reserve_outputs()
       _prepare_test_subsets()
       run_flat_evaluation()                  runners/flat_evaluation.py
@@ -518,11 +553,11 @@ run_evaluate.main()
           publish_scores()
 ```
 
-Output reservation happens before dataset/model work. Contact validation
-precedes reservation. Fitting, when required, happens once for the primary
-predictor and each independent control; test views reuse the fitted resources.
-Reservation records success or failure, and the runtime closes tracking when
-the run exits.
+Output reservation happens before dataset/model work. Contact and retrieval
+pipeline validation precedes reservation. Fitting, when required, happens once
+for the primary predictor and each independent control; test views reuse the
+fitted resources. Reservation records success or failure, and the runtime
+closes tracking when the run exits.
 
 <a id="step-1--prepare"></a>
 
@@ -572,7 +607,8 @@ returned results.
 Ordinary flat evaluation uses one application-owned `Accelerator`. To launch
 with Accelerate, replace `uv run python -m` with
 `uv run accelerate launch --module` and supply the appropriate launch options
-or a config from `configs/accelerate/`. Contact and ProteinGym require one process.
+or a config from `configs/accelerate/`. Contact, retrieval, and ProteinGym
+require one process.
 
 All ranks must participate in collectives, control preparation, and checkpoint
 state gathering. Only the main rank publishes outputs and scores gathered flat

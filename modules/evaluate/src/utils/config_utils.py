@@ -97,7 +97,8 @@ def validate_cross_step_dependencies(config: EvaluationConfig) -> EvaluationConf
             "sequence_regression only."
         )
     if config.workspace.task_type != "retrieval" and (
-        steps.predict.retrieval.k is not None
+        steps.predict.retrieval.split != "test"
+        or steps.predict.retrieval.k is not None
         or steps.predict.retrieval.identity is not None
     ):
         raise ValueError(

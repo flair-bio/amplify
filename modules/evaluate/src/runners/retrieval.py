@@ -34,24 +34,24 @@ from modules.evaluate.src.artifacts.results import (
 from modules.evaluate.src.artifacts.workspace import EvaluationWorkspace
 from modules.evaluate.src.config import EvaluationConfig
 from modules.evaluate.src.dataset.loading import load_raw_evaluation_dataset
+from modules.evaluate.src.dataset.retrieval import (
+    load_homology,
+    load_protocol,
+    load_scoring_inputs,
+    resolve_protocol_dir,
+)
+from modules.evaluate.src.metrics.retrieval_metrics import ec_accuracy, score_fmax
 from modules.evaluate.src.metrics.tables import build_long_df
 from modules.evaluate.src.model.embeddings import (
     pool_hidden_states,
     residue_attention_mask,
 )
 from modules.evaluate.src.model.factory import build_backbone, load_tokenizer
-from modules.evaluate.src.tasks.retrieval_ec import ec_predictions
-from modules.evaluate.src.tasks.retrieval_go import (
+from modules.evaluate.src.tasks.retrieval import (
+    ec_predictions,
     go_predictions,
-    load_scoring_inputs,
-    score_fmax,
-)
-from modules.evaluate.src.tasks.retrieval_protocol import (
-    PROTOCOL_METRICS,
-    load_homology,
-    load_protocol,
     rank_cosine,
-    resolve_protocol_dir,
+    validate_protocol_metrics,
     validate_retrieval_pipeline,
 )
 from modules.evaluate.src.utils.config_utils import dataset_source_identity
@@ -126,73 +126,69 @@ def _load_embeddings(
     return embeddings
 
 
-def _evaluate_ec_splits(
+def _evaluate_ec_split(
     dataset: DatasetDict,
     protocol_dir: Path,
     gallery_vectors: torch.Tensor,
     gallery_ids: list[str],
     gallery_labels: list[list[str]],
     *,
+    split: str,
     device: torch.device,
     k: int,
     identity: float,
-) -> tuple[dict[str, float | None], dict[str, pl.DataFrame]]:
+) -> tuple[dict[str, float | None], pl.DataFrame]:
     all_scores: dict[str, float | None] = {}
-    split_predictions: dict[str, pl.DataFrame] = {}
     device_vectors = gallery_vectors.to(device)
     combined_gallery_rows = np.arange(len(gallery_vectors), dtype=np.int64)
-    for split in ("validation", "test"):
-        frame = dataset[split]
-        query_rows = np.asarray(list(frame["gallery_row"]), dtype=np.int64)
-        if any(
-            gallery_ids[int(row)] != query_id
-            for row, query_id in zip(query_rows, frame["id"], strict=True)
-        ):
-            raise ValueError(f"{split} query IDs do not match gallery rows")
-        homology = load_homology(
-            protocol_dir / f"{split}_homology.parquet",
-            len(query_rows),
-            len(gallery_vectors),
-        )
-        logger.info(
-            "Starting retrieval_ec %s retrieval: %d queries, %d gallery proteins (k=%d, identity=%s)",
-            split,
-            len(query_rows),
-            len(combined_gallery_rows),
-            k,
-            identity,
-        )
-        batches = rank_cosine(
-            device_vectors,
-            query_rows,
-            combined_gallery_rows,
-            homology,
-            identity,
-            exclude_self=True,
-        )
-        predictions = list(ec_predictions(batches, gallery_labels, query_rows, k))
-        logger.info("Scoring retrieval_ec %s predictions", split)
-        correct = [value for _, value in predictions if value is not None]
-        all_scores[f"{split}_ec_accuracy"] = (
-            float(np.mean(correct, dtype=np.float32)) if correct else None
-        )
-        logger.info(
-            "Completed retrieval_ec %s scoring: ec_accuracy=%s",
-            split,
-            all_scores[f"{split}_ec_accuracy"],
-        )
-        split_predictions[split] = pl.DataFrame(
-            {
-                "id": list(frame["id"]),
-                "prediction": [value for value, _ in predictions],
-                "label": [list(value) for value in frame["labels"]],
-                "correct": [value for _, value in predictions],
-            }
-        )
+    frame = dataset[split]
+    query_rows = np.asarray(list(frame["gallery_row"]), dtype=np.int64)
+    if any(
+        gallery_ids[int(row)] != query_id
+        for row, query_id in zip(query_rows, frame["id"], strict=True)
+    ):
+        raise ValueError(f"{split} query IDs do not match gallery rows")
+    homology = load_homology(
+        protocol_dir / f"{split}_homology.parquet",
+        len(query_rows),
+        len(gallery_vectors),
+    )
+    logger.info(
+        "Starting retrieval_ec %s retrieval: %d queries, %d gallery proteins (k=%d, identity=%s)",
+        split,
+        len(query_rows),
+        len(combined_gallery_rows),
+        k,
+        identity,
+    )
+    batches = rank_cosine(
+        device_vectors,
+        query_rows,
+        combined_gallery_rows,
+        homology,
+        identity,
+        exclude_self=True,
+    )
+    predictions = list(ec_predictions(batches, gallery_labels, query_rows, k))
+    logger.info("Scoring retrieval_ec %s predictions", split)
+    all_scores[f"{split}_ec_accuracy"] = ec_accuracy(predictions)["accuracy"]
+    logger.info(
+        "Completed retrieval_ec %s scoring: ec_accuracy=%s",
+        split,
+        all_scores[f"{split}_ec_accuracy"],
+    )
+    split_predictions = pl.DataFrame(
+        {
+            "id": list(frame["id"]),
+            "prediction": [value for value, _ in predictions],
+            "label": [list(value) for value in frame["labels"]],
+            "correct": [value for _, value in predictions],
+        }
+    )
     return all_scores, split_predictions
 
 
-def _evaluate_go_splits(
+def _evaluate_go_split(
     dataset: DatasetDict,
     protocol_dir: Path,
     gallery_vectors: torch.Tensor,
@@ -200,86 +196,85 @@ def _evaluate_go_splits(
     gallery_labels: list[list[str]],
     split_embeddings: Callable[[str], tuple[torch.Tensor, Any]],
     *,
+    split: str,
     device: torch.device,
     k: int,
     identity: float,
-) -> tuple[dict[str, float | None], dict[str, pl.DataFrame]]:
+) -> tuple[dict[str, float | None], pl.DataFrame]:
     scoring = load_scoring_inputs(protocol_dir / "scoring_inputs.json.gz")
     all_scores: dict[str, float | None] = {}
-    split_predictions: dict[str, pl.DataFrame] = {}
-    for split in ("validation", "test"):
-        frame = dataset[split]
-        if split == "validation":
-            query_rows = np.asarray(list(frame["gallery_row"]), dtype=np.int64)
-            if any(
-                gallery_ids[int(row)] != query_id
-                for row, query_id in zip(query_rows, frame["id"], strict=True)
-            ):
-                raise ValueError("validation query IDs do not match gallery rows")
-            held_out = np.setdiff1d(
-                np.arange(len(gallery_vectors), dtype=np.int64),
-                query_rows,
-            )
-            combined = gallery_vectors
-            gallery_rows = held_out
-            gallery_labels_for_split = [
-                gallery_labels[index] for index in held_out.tolist()
-            ]
-        else:
-            query_vectors, _ = split_embeddings(split)
-            unique_query_vectors: list[torch.Tensor] = []
-            query_rows_list: list[int] = []
-            next_row = len(gallery_vectors)
-            for row, gallery_row in zip(query_vectors, frame["gallery_row"]):
-                if gallery_row is not None:
-                    query_rows_list.append(int(gallery_row))
-                else:
-                    query_rows_list.append(next_row)
-                    unique_query_vectors.append(row.unsqueeze(0))
-                    next_row += 1
-            combined = (
-                torch.cat([gallery_vectors, *unique_query_vectors], dim=0)
-                if unique_query_vectors
-                else gallery_vectors
-            )
-            gallery_rows = np.arange(len(gallery_vectors), dtype=np.int64)
-            query_rows = np.asarray(query_rows_list, dtype=np.int64)
-            gallery_labels_for_split = gallery_labels
-        homology = load_homology(
-            protocol_dir / f"{split}_homology.parquet",
-            len(query_rows),
-            len(gallery_rows),
+    frame = dataset[split]
+    if split == "validation":
+        query_rows = np.asarray(list(frame["gallery_row"]), dtype=np.int64)
+        if any(
+            gallery_ids[int(row)] != query_id
+            for row, query_id in zip(query_rows, frame["id"], strict=True)
+        ):
+            raise ValueError("validation query IDs do not match gallery rows")
+        held_out = np.setdiff1d(
+            np.arange(len(gallery_vectors), dtype=np.int64),
+            query_rows,
         )
-        logger.info(
-            "Starting retrieval_go %s retrieval: %d queries, %d gallery proteins (k=%d, identity=%s)",
-            split,
-            len(query_rows),
-            len(gallery_rows),
-            k,
-            identity,
+        combined = gallery_vectors
+        gallery_rows = held_out
+        gallery_labels_for_split = [
+            gallery_labels[index] for index in held_out.tolist()
+        ]
+    else:
+        query_vectors, _ = split_embeddings(split)
+        unique_query_vectors: list[torch.Tensor] = []
+        query_rows_list: list[int] = []
+        next_row = len(gallery_vectors)
+        for row, gallery_row in zip(query_vectors, frame["gallery_row"]):
+            if gallery_row is not None:
+                query_rows_list.append(int(gallery_row))
+            else:
+                query_rows_list.append(next_row)
+                unique_query_vectors.append(row.unsqueeze(0))
+                next_row += 1
+        combined = (
+            torch.cat([gallery_vectors, *unique_query_vectors], dim=0)
+            if unique_query_vectors
+            else gallery_vectors
         )
-        triples = list(
-            go_predictions(
-                combined.to(device),
-                list(frame["id"]),
-                query_rows,
-                gallery_rows,
-                gallery_labels_for_split,
-                homology,
-                scoring,
-                k=k,
-                identity=identity,
-            )
+        gallery_rows = np.arange(len(gallery_vectors), dtype=np.int64)
+        query_rows = np.asarray(query_rows_list, dtype=np.int64)
+        gallery_labels_for_split = gallery_labels
+    homology = load_homology(
+        protocol_dir / f"{split}_homology.parquet",
+        len(query_rows),
+        len(gallery_rows),
+    )
+    logger.info(
+        "Starting retrieval_go %s retrieval: %d queries, %d gallery proteins (k=%d, identity=%s)",
+        split,
+        len(query_rows),
+        len(gallery_rows),
+        k,
+        identity,
+    )
+    triples = list(
+        go_predictions(
+            combined.to(device),
+            list(frame["id"]),
+            query_rows,
+            gallery_rows,
+            gallery_labels_for_split,
+            homology,
+            scoring,
+            k=k,
+            identity=identity,
         )
-        logger.info("Scoring retrieval_go %s predictions", split)
-        fmax = score_fmax(triples, scoring["aspects"], split)
-        all_scores.update({f"{split}_{name}": value for name, value in fmax.items()})
-        logger.info("Completed retrieval_go %s scoring: %s", split, fmax)
-        split_predictions[split] = pl.DataFrame(
-            triples,
-            schema={"id": pl.String, "term": pl.String, "prediction": pl.Float64},
-            orient="row",
-        )
+    )
+    logger.info("Scoring retrieval_go %s predictions", split)
+    fmax = score_fmax(triples, scoring["aspects"], split)
+    all_scores.update({f"{split}_{name}": value for name, value in fmax.items()})
+    logger.info("Completed retrieval_go %s scoring: %s", split, fmax)
+    split_predictions = pl.DataFrame(
+        triples,
+        schema={"id": pl.String, "term": pl.String, "prediction": pl.Float64},
+        orient="row",
+    )
     return all_scores, split_predictions
 
 
@@ -300,21 +295,16 @@ def run_retrieval_evaluation(
             revision=workspace.config.dataset_revision,
         )
 
+    selected_split = config.steps.predict.retrieval.split
     protocol_dir = resolve_protocol_dir(
         source,
         config_name=workspace.config.dataset_config_name,
         revision=workspace.config.dataset_revision,
+        split=selected_split,
     )
     manifest = load_protocol(protocol_dir)
     protocol = manifest["task"]
-    expected_metrics = PROTOCOL_METRICS[protocol]
-    if (
-        config.steps.score.metrics is not None
-        and frozenset(config.steps.score.metrics) != expected_metrics
-    ):
-        raise ValueError(
-            f"Retrieval protocol '{protocol}' reports fixed metrics {sorted(expected_metrics)}"
-        )
+    validate_protocol_metrics(protocol, config.steps.score.metrics)
     identity = config.steps.predict.retrieval.identity
     if identity is None:
         identity = manifest["default_identity_threshold"]
@@ -392,24 +382,26 @@ def run_retrieval_evaluation(
     gallery_labels = [list(value) for value in gallery["labels"]]
 
     if protocol == "ec":
-        all_scores, split_predictions = _evaluate_ec_splits(
+        all_scores, predictions = _evaluate_ec_split(
             dataset,
             protocol_dir,
             gallery_vectors,
             gallery_ids,
             gallery_labels,
+            split=selected_split,
             device=accelerator.device,
             k=k,
             identity=identity,
         )
     else:
-        all_scores, split_predictions = _evaluate_go_splits(
+        all_scores, predictions = _evaluate_go_split(
             dataset,
             protocol_dir,
             gallery_vectors,
             gallery_ids,
             gallery_labels,
             split_embeddings,
+            split=selected_split,
             device=accelerator.device,
             k=k,
             identity=identity,
@@ -423,27 +415,23 @@ def run_retrieval_evaluation(
         dataset_config_name=workspace.config.dataset_config_name,
         dataset_revision=workspace.config.dataset_revision,
         task_type=workspace.task_type,
-        split="test",
+        split=selected_split,
         seed=config.seed,
         head_type=None,
         variant=workspace.variant,
     )
 
-    test_predictions_path: Path | None = None
+    predictions_path: Path | None = None
     if config.steps.predict.persist_to_disk:
-        for split, frame in split_predictions.items():
-            path = write_parquet(
-                frame, workspace.run_root / f"{split}_predictions.parquet"
-            )
-            if split == "test":
-                test_predictions_path = path
+        predictions_path = write_parquet(
+            predictions,
+            workspace.run_root / f"{selected_split}_predictions.parquet",
+        )
 
     predict = PredictOutput(
         metadata=metadata,
-        predictions=split_predictions.get(
-            "test", pl.DataFrame(schema={"id": pl.String})
-        ),
-        predictions_path=test_predictions_path,
+        predictions=predictions,
+        predictions_path=predictions_path,
         config=config.steps.predict.model_dump(mode="json"),
     )
 
@@ -473,6 +461,7 @@ def run_retrieval_evaluation(
         "retrieval",
         {
             "protocol_id": manifest["protocol_id"],
+            "split": selected_split,
             "k": k,
             "identity": identity,
         },

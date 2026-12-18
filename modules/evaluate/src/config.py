@@ -699,6 +699,7 @@ class TuneConfig(BaseModel):
 class RetrievalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    split: Literal["test", "validation"] = "test"
     k: PositiveInt | None = None
     identity: float | None = Field(default=None, ge=0, le=1)
 

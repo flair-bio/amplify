@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import importlib.util
 import json
-import logging
 import os
 import sys
 import types
@@ -20,18 +19,19 @@ from accelerate import Accelerator
 from datasets import Dataset, DatasetDict
 
 from modules.evaluate.src.dataset.loading import load_raw_evaluation_dataset
+from modules.evaluate.src.dataset.retrieval import load_protocol, resolve_protocol_dir
+from modules.evaluate.src.metrics.retrieval_metrics import ec_accuracy, score_fmax
 from modules.evaluate.src.runners import retrieval
 from modules.evaluate.src.runners.pipeline import run_evaluation
 from modules.evaluate.src.runners.retrieval import _extract_embeddings
 from modules.evaluate.src.runners.runtime import Runtime
 from modules.evaluate.src.tasks.registry import get_flat_task
-from modules.evaluate.src.tasks.retrieval_ec import ec_accuracy
-from modules.evaluate.src.tasks.retrieval_go import go_predictions, score_fmax
-from modules.evaluate.src.tasks.retrieval_protocol import (
-    load_protocol,
+from modules.evaluate.src.tasks.retrieval import (
+    ec_predictions,
+    go_predictions,
     normalize_embeddings,
     rank_cosine,
-    resolve_protocol_dir,
+    validate_protocol_metrics,
 )
 from modules.evaluate.src.utils.config_utils import load_evaluation_config
 
@@ -48,7 +48,8 @@ def _reference_dir() -> Path:
     return path
 
 
-def test_hub_protocol_download_pins_sidecars(monkeypatch, tmp_path):
+@pytest.mark.parametrize("split", ["test", "validation"])
+def test_hub_protocol_download_pins_sidecars(monkeypatch, tmp_path, split):
     import huggingface_hub
 
     calls = []
@@ -65,9 +66,15 @@ def test_hub_protocol_download_pins_sidecars(monkeypatch, tmp_path):
         return str(path)
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
-    resolved = resolve_protocol_dir("org/suite", config_name="retrieval_go")
+    resolved = resolve_protocol_dir(
+        "org/suite", config_name="retrieval_go", split=split
+    )
     assert resolved == snapshot / "retrieval_go" / "protocol"
-    assert len(calls) == 4
+    assert [name for name, _ in calls] == [
+        "retrieval_go/protocol/manifest.json",
+        f"retrieval_go/protocol/{split}_homology.parquet",
+        "retrieval_go/protocol/scoring_inputs.json.gz",
+    ]
     assert all(revision == "a" * 40 for _, revision in calls[1:])
 
 
@@ -76,16 +83,15 @@ def test_retrieval_task_is_not_flat_task():
         get_flat_task("retrieval")
 
 
-def test_load_protocol_does_not_require_file_checksums(tmp_path):
-    manifest = {
-        "task": "ec",
-        "protocol_id": "synthetic",
-        "default_identity_threshold": 0.3,
-        "default_k": 1,
-    }
-    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+def test_load_protocol_rejects_unknown_protocol(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"task": "unknown"}))
+    with pytest.raises(ValueError, match="Unknown retrieval protocol"):
+        load_protocol(tmp_path)
 
-    assert load_protocol(tmp_path) == manifest
+
+def test_retrieval_protocol_rejects_mismatched_metrics():
+    with pytest.raises(ValueError, match="fixed metrics"):
+        validate_protocol_metrics("go", ["ec_accuracy"])
 
 
 def test_normalize_embeddings_rejects_1d_input():
@@ -106,6 +112,14 @@ def test_normalize_embeddings_rejects_1d_input():
         (["steps.prepare.embedding_cache.layers=[0,-1]"], "final-layer"),
         (["steps.prepare.embedding_cache.dtype=float16"], "float32"),
         (["steps.prepare.embedding_cache.autocast_dtype=bfloat16"], "autocast_dtype"),
+        (["steps.prepare.split.name=other"], "unchanged fixed benchmark splits"),
+        (["steps.prepare.split.train=other"], "unchanged fixed benchmark splits"),
+        (["steps.prepare.split.validation=other"], "unchanged fixed benchmark splits"),
+        (["steps.prepare.split.test=other"], "unchanged fixed benchmark splits"),
+        (
+            ["steps.prepare.split.refit_additional_splits=[other]"],
+            "unchanged fixed benchmark splits",
+        ),
     ],
 )
 def test_validate_retrieval_config_rejects_unsupported_overrides(overrides, match):
@@ -121,7 +135,25 @@ def test_validate_retrieval_config_rejects_unsupported_overrides(overrides, matc
         )
 
 
-def test_non_retrieval_task_rejects_retrieval_config():
+@pytest.mark.parametrize("train_split", ["train", "gallery"])
+def test_retrieval_accepts_fixed_train_split_names(train_split):
+    config = load_evaluation_config(
+        [CONFIGS_DIR / "config.yaml", CONFIGS_DIR / "datasets/retrieval_ec.yaml"],
+        [
+            "workspace.model_name=smoke",
+            "workspace.model_repo_id=smoke",
+            "workspace.run_id=smoke",
+            f"steps.prepare.split.train={train_split}",
+        ],
+    )
+    assert config.steps.prepare.split.train == train_split
+
+
+@pytest.mark.parametrize(
+    "override",
+    ["steps.predict.retrieval.k=5", "steps.predict.retrieval.split=validation"],
+)
+def test_non_retrieval_task_rejects_retrieval_config(override):
     with pytest.raises(ValueError, match="retrieval tasks only"):
         load_evaluation_config(
             [
@@ -132,30 +164,26 @@ def test_non_retrieval_task_rejects_retrieval_config():
                 "workspace.model_name=smoke",
                 "workspace.model_repo_id=smoke",
                 "workspace.run_id=smoke",
-                "steps.predict.retrieval.k=5",
+                override,
             ],
         )
 
 
 @pytest.mark.parametrize("task", ["retrieval_ec", "retrieval_go"])
+@pytest.mark.parametrize("split", ["test", "validation"])
 def test_retrieval_pipeline_writes_scores(
-    tmp_path, monkeypatch, protein_tokenizer, task, caplog
+    tmp_path, monkeypatch, protein_tokenizer, task, split
 ):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
     root = tmp_path / task
     protocol = root / "protocol"
     protocol.mkdir(parents=True)
-    table = pa.table(
-        {
-            "query_index": pa.array([], type=pa.int32()),
-            "target_index": pa.array([], type=pa.int32()),
-            "identity": pa.array([], type=pa.float32()),
+    pl.DataFrame(
+        schema={
+            "query_index": pl.Int32,
+            "target_index": pl.Int32,
+            "identity": pl.Float32,
         }
-    )
-    for split in ("validation", "test"):
-        pq.write_table(table, protocol / f"{split}_homology.parquet")
+    ).write_parquet(protocol / f"{split}_homology.parquet")
     if task == "retrieval_go":
         data = {
             "terms": ["GO:1"],
@@ -167,6 +195,19 @@ def test_retrieval_pipeline_writes_scores(
         }
         with gzip.open(protocol / "scoring_inputs.json.gz", "wt") as file:
             json.dump({"version": 1, "aspects": {"biological_process": data}}, file)
+        if split == "validation":
+            predict = retrieval.go_predictions
+
+            def predict_with_holdout(
+                vectors, query_ids, query_rows, gallery_rows, *args, **kwargs
+            ):
+                assert query_rows.tolist() == [0]
+                assert gallery_rows.tolist() == [1, 2]
+                return predict(
+                    vectors, query_ids, query_rows, gallery_rows, *args, **kwargs
+                )
+
+            monkeypatch.setattr(retrieval, "go_predictions", predict_with_holdout)
     (protocol / "manifest.json").write_text(
         json.dumps(
             {
@@ -189,8 +230,7 @@ def test_retrieval_pipeline_writes_scores(
     dataset = DatasetDict(
         {
             "gallery": gallery,
-            "validation": gallery.select([0]),
-            "test": gallery.select([2]),
+            split: gallery.select([0] if split == "validation" else [2]),
         }
     )
 
@@ -203,13 +243,12 @@ def test_retrieval_pipeline_writes_scores(
         monkeypatch.setattr(retrieval, "load_tokenizer", lambda *a: protein_tokenizer)
         monkeypatch.setattr(retrieval, "build_backbone", lambda *a, **k: Backbone())
         monkeypatch.setattr(retrieval, "weights_fingerprint", lambda *a: "smoke")
-        monkeypatch.setattr(
-            retrieval,
-            "_extract_embeddings",
-            lambda model, tokenizer, sequences, accelerator, **kwargs: torch.tensor(
-                [vectors_by_seq[s] for s in sequences]
-            ),
-        )
+
+        def extract(model, tokenizer, sequences, accelerator, *, max_length, **kwargs):
+            assert max_length == 32
+            return torch.tensor([vectors_by_seq[s] for s in sequences])
+
+        monkeypatch.setattr(retrieval, "_extract_embeddings", extract)
     config = load_evaluation_config(
         [CONFIGS_DIR / "config.yaml", CONFIGS_DIR / "datasets" / f"{task}.yaml"],
         [
@@ -218,11 +257,16 @@ def test_retrieval_pipeline_writes_scores(
             "workspace.model_name=smoke",
             f"workspace.model_repo_id={checkpoint or 'smoke'}",
             "workspace.run_id=smoke",
+            *(
+                ["steps.predict.retrieval.split=validation"]
+                if split == "validation"
+                else []
+            ),
         ],
     )
     accelerator = Accelerator(cpu=not bool(checkpoint and torch.cuda.is_available()))
-    caplog.set_level(logging.INFO, logger=retrieval.__name__)
     result = run_evaluation(config, Runtime(accelerator.device, accelerator), dataset)
+    assert config.steps.prepare.max_length == 2048
     score = result.scores[None]
     run_root = result.evaluations[0].workspace.run_root
     assert score.scores_path == run_root / "run_manifest.json"
@@ -232,142 +276,45 @@ def test_retrieval_pipeline_writes_scores(
     manifest = json.loads((run_root / "run_manifest.json").read_text())
     assert manifest["score"]["scores"] == score.scores
     expected_keys = (
-        {"validation_ec_accuracy", "test_ec_accuracy"}
+        {f"{split}_ec_accuracy"}
         if task == "retrieval_ec"
-        else {
-            "validation_fmax_bp",
-            "validation_fmax_cc",
-            "validation_fmax_mf",
-            "test_fmax_bp",
-            "test_fmax_cc",
-            "test_fmax_mf",
-        }
+        else {f"{split}_fmax_{aspect}" for aspect in ("bp", "cc", "mf")}
     )
     assert set(score.scores) == expected_keys
     assert manifest["retrieval"] == {
         "protocol_id": "synthetic",
+        "split": split,
         "k": 1,
         "identity": 0.3,
     }
-    assert (run_root / "validation_predictions.parquet").exists()
-    assert (run_root / "test_predictions.parquet").exists()
-    assert result.predictions[None].predictions_path == run_root / "test_predictions.parquet"
-    for split in ("validation", "test"):
-        gallery_count = 2 if task == "retrieval_go" and split == "validation" else 3
-        assert (
-            f"Starting {task} {split} retrieval: 1 queries, "
-            f"{gallery_count} gallery proteins" in caplog.text
-        )
-        assert f"Scoring {task} {split} predictions" in caplog.text
-        assert f"Completed {task} {split} scoring:" in caplog.text
-    assert f"Retrieval results written to {run_root}" in caplog.text
+    other_split = "validation" if split == "test" else "test"
+    assert not (run_root / f"{other_split}_predictions.parquet").exists()
+    predictions_path = result.predictions[None].predictions_path
+    assert predictions_path == run_root / f"{split}_predictions.parquet"
+    assert predictions_path.exists()
+    assert result.predictions[None].metadata.split == split
+    assert score.metadata.split == split
+    assert set(pl.read_parquet(score.long_path)["split"].to_list()) == {split}
 
 
-def test_retrieval_extracts_with_protein_tokenizer(protein_tokenizer):
+def test_retrieval_embedding_extraction_truncates_deterministically(protein_tokenizer):
     class Backbone(torch.nn.Module):
         def forward(self, input_ids, attention_mask, **kwargs):
             assert input_ids.shape[1] <= 16
-            return type("Output", (), {"last_hidden_state": input_ids.unsqueeze(-1)})()
+            return SimpleNamespace(last_hidden_state=input_ids.unsqueeze(-1))
 
+    sequence = "A" * 14 + "C" * 30
     embeddings = _extract_embeddings(
         Backbone(),
         protein_tokenizer,
-        ["A" * 30, "AC"],
+        [sequence, "AC"],
         Accelerator(cpu=True),
         batch_size=2,
         max_length=16,
     )
     assert embeddings.shape == (2, 1)
     assert torch.isfinite(embeddings).all()
-
-
-def test_retrieval_truncation_is_deterministic(protein_tokenizer):
-    class Backbone(torch.nn.Module):
-        def forward(self, input_ids, attention_mask, **kwargs):
-            return SimpleNamespace(last_hidden_state=input_ids.unsqueeze(-1))
-
-    sequence = "A" * 14 + "C" * 30
-    embedding = _extract_embeddings(
-        Backbone(),
-        protein_tokenizer,
-        [sequence],
-        Accelerator(cpu=True),
-        batch_size=1,
-        max_length=16,
-    )
-    assert embedding.item() == protein_tokenizer.convert_tokens_to_ids("A")
-
-
-def test_retrieval_runner_clamps_max_length_without_mutating_config(
-    tmp_path, monkeypatch, protein_tokenizer
-):
-    class Backbone(torch.nn.Module):
-        config = SimpleNamespace(max_position_embeddings=16)
-
-        def forward(self, input_ids, attention_mask, **kwargs):
-            assert input_ids.shape[1] <= 16
-            return SimpleNamespace(last_hidden_state=input_ids.unsqueeze(-1))
-
-    (tmp_path / "manifest.json").write_text(
-        '{"default_identity_threshold": 0.3, "default_k": 3}'
-    )
-    monkeypatch.setattr(retrieval, "resolve_protocol_dir", lambda *a, **k: tmp_path)
-    monkeypatch.setattr(
-        retrieval,
-        "load_protocol",
-        lambda *a: {
-            "task": "ec",
-            "default_identity_threshold": 0.3,
-            "default_k": 3,
-        },
-    )
-    monkeypatch.setattr(retrieval, "load_tokenizer", lambda *a: protein_tokenizer)
-    monkeypatch.setattr(retrieval, "build_backbone", lambda *a, **k: Backbone())
-    monkeypatch.setattr(retrieval, "weights_fingerprint", lambda *a: "test")
-
-    class ExtractionComplete(Exception):
-        pass
-
-    def extract_then_stop(**kwargs):
-        assert kwargs["extract"]().shape == (1, 1)
-        raise ExtractionComplete
-
-    monkeypatch.setattr(retrieval, "_load_embeddings", extract_then_stop)
-    prepare = SimpleNamespace(
-        max_length=32,
-        embedding_batch_size=1,
-        embedding_cache=SimpleNamespace(max_cache_gb=1, cache_policy="off"),
-    )
-    config = SimpleNamespace(
-        steps=SimpleNamespace(
-            prepare=prepare,
-            predict=SimpleNamespace(
-                retrieval=SimpleNamespace(identity=None, k=None)
-            ),
-            score=SimpleNamespace(metrics=None),
-        ),
-        seed=1,
-    )
-    workspace = SimpleNamespace(
-        dataset_repo_id=str(tmp_path),
-        dataset_name="retrieval_ec",
-        task_type="retrieval",
-        config=SimpleNamespace(
-            dataset_config_name="retrieval_ec", dataset_revision=None
-        ),
-        model_repo_id="dummy",
-        model_name="dummy",
-        model_kwargs={},
-        embeddings_path=tmp_path / "cache",
-    )
-    dataset = DatasetDict(
-        {"gallery": Dataset.from_dict({"id": ["p1"], "sequence": ["A" * 30]})}
-    )
-    with pytest.raises(ExtractionComplete):
-        retrieval.run_retrieval_evaluation(
-            config, workspace, Accelerator(cpu=True), dataset=dataset
-        )
-    assert prepare.max_length == 32
+    assert embeddings[0].item() == protein_tokenizer.convert_tokens_to_ids("A")
 
 
 def test_local_retrieval_suite_root_loading(tmp_path):
@@ -415,7 +362,7 @@ def test_ec_synthetic_ranking_and_before_topk_homology():
         exclude_self=True,
     )
     labels = [["1.1.1.1"], ["1.1.1.2"], ["1.1.1.1"], ["1.1.1.3"]]
-    result = ec_accuracy(batches, labels, query_rows, k=1)
+    result = ec_accuracy(ec_predictions(batches, labels, query_rows, k=1))
     assert result["accuracy"] == 0.5
     assert result["scored_queries"] == 2
 
@@ -495,12 +442,19 @@ def test_synthetic_reference_retrieval_parity(split, task, monkeypatch):
             args.k,
         )
         actual = ec_accuracy(
-            rank_cosine(
-                vectors, query_rows, None, homology, args.identity, exclude_self=True
-            ),
-            labels,
-            query_rows,
-            args.k,
+            ec_predictions(
+                rank_cosine(
+                    vectors,
+                    query_rows,
+                    None,
+                    homology,
+                    args.identity,
+                    exclude_self=True,
+                ),
+                labels,
+                query_rows,
+                args.k,
+            )
         )
         assert actual == expected
         return
@@ -514,8 +468,9 @@ def test_synthetic_reference_retrieval_parity(split, task, monkeypatch):
                 {},
             )
 
-    parent, child = Term("GO:1", "biological_process"), Term(
-        "GO:2", "biological_process"
+    parent, child = (
+        Term("GO:1", "biological_process"),
+        Term("GO:2", "biological_process"),
     )
     child.parents = {parent}
     dag = {"GO:1": parent, "GO:2": child, "GO:ALT": child}
