@@ -59,20 +59,22 @@ def test_hub_protocol_download_pins_sidecars(monkeypatch, tmp_path):
         calls.append((filename, kwargs.get("revision")))
         path = snapshot / filename
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        if filename.endswith("manifest.json"):
+            path.write_text(json.dumps({"task": "go"}))
+        else:
+            path.touch()
         return str(path)
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
-    resolved = resolve_protocol_dir("org/suite", task_name="retrieval_go")
+    resolved = resolve_protocol_dir("org/suite", config_name="retrieval_go")
     assert resolved == snapshot / "retrieval_go" / "protocol"
     assert len(calls) == 4
     assert all(revision == "a" * 40 for _, revision in calls[1:])
 
 
-@pytest.mark.parametrize("task", ["retrieval_ec", "retrieval_go"])
-def test_retrieval_tasks_are_not_flat_tasks(task):
+def test_retrieval_task_is_not_flat_task():
     with pytest.raises(TypeError, match="structured scoring"):
-        get_flat_task(task)
+        get_flat_task("retrieval")
 
 
 def test_load_protocol_rejects_checksum_mismatch(tmp_path):
@@ -93,7 +95,7 @@ def test_load_protocol_rejects_checksum_mismatch(tmp_path):
         )
     )
     with pytest.raises(ValueError, match="checksum mismatch"):
-        load_protocol(tmp_path, "retrieval_ec")
+        load_protocol(tmp_path)
 
 
 def test_normalize_embeddings_rejects_1d_input():
@@ -111,7 +113,9 @@ def test_normalize_embeddings_rejects_1d_input():
         (["steps.predict.test_subsets={sub: {col: 1}}"], "test_subsets"),
         (["steps.score.bootstrap_enabled=true"], "bootstrap"),
         (["steps.prepare.packed=true"], "packed"),
+        (["steps.prepare.embedding_cache.layers=[0,-1]"], "final-layer"),
         (["steps.prepare.embedding_cache.dtype=float16"], "float32"),
+        (["steps.prepare.embedding_cache.autocast_dtype=bfloat16"], "autocast_dtype"),
     ],
 )
 def test_validate_retrieval_config_rejects_unsupported_overrides(overrides, match):
@@ -241,6 +245,19 @@ def test_retrieval_pipeline_writes_scores(
     assert not pl.read_parquet(score.long_path).is_empty()
     manifest = json.loads((run_root / "run_manifest.json").read_text())
     assert manifest["score"]["scores"] == score.scores
+    expected_keys = (
+        {"validation_ec_accuracy", "test_ec_accuracy"}
+        if task == "retrieval_ec"
+        else {
+            "validation_fmax_bp",
+            "validation_fmax_cc",
+            "validation_fmax_mf",
+            "test_fmax_bp",
+            "test_fmax_cc",
+            "test_fmax_mf",
+        }
+    )
+    assert set(score.scores) == expected_keys
     assert manifest["retrieval"] == {
         "protocol_id": "synthetic",
         "k": 1,
@@ -313,6 +330,7 @@ def test_retrieval_runner_clamps_max_length_without_mutating_config(
         retrieval,
         "load_protocol",
         lambda *a: {
+            "task": "ec",
             "default_identity_threshold": 0.3,
             "default_k": 3,
         },
@@ -336,14 +354,16 @@ def test_retrieval_runner_clamps_max_length_without_mutating_config(
     )
     config = SimpleNamespace(
         steps=SimpleNamespace(
-            prepare=prepare, retrieval=SimpleNamespace(identity=None, k=None)
+            prepare=prepare,
+            retrieval=SimpleNamespace(identity=None, k=None),
+            score=SimpleNamespace(metrics=None),
         ),
         seed=1,
     )
     workspace = SimpleNamespace(
         dataset_repo_id=str(tmp_path),
         dataset_name="retrieval_ec",
-        task_type="retrieval_ec",
+        task_type="retrieval",
         config=SimpleNamespace(
             dataset_config_name="retrieval_ec", dataset_revision=None
         ),
@@ -439,7 +459,7 @@ def test_go_cafa_fmax_matches_reference_cafa_score_synthetic():
     predictions = [("p1", "GO:2", 0.8), ("p2", "GO:1", 0.9)]
     ours = score_fmax(predictions, aspects, "validation")
     theirs = reference.score_fmax(predictions, aspects, "validation")
-    assert ours == theirs
+    assert ours == {f"fmax_{k.lower()}": v for k, v in theirs.items()}
 
 
 @pytest.mark.parametrize("split", ["validation", "test"])
@@ -562,6 +582,7 @@ def test_synthetic_reference_retrieval_parity(split, task, monkeypatch):
         )
     )
     assert actual == expected
-    assert score_fmax(actual, aspects, split) == cafa.score_fmax(
-        expected, aspects, split
-    )
+    theirs = cafa.score_fmax(expected, aspects, split)
+    assert score_fmax(actual, aspects, split) == {
+        f"fmax_{k.lower()}": v for k, v in theirs.items()
+    }

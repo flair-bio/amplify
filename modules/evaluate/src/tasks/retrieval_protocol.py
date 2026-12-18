@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import polars as pl
@@ -15,7 +15,12 @@ import torch
 if TYPE_CHECKING:
     from modules.evaluate.src.config import EvaluationConfig
 
-RETRIEVAL_TASKS = frozenset({"retrieval_ec", "retrieval_go"})
+EC_METRIC_NAMES = ("ec_accuracy",)
+GO_METRIC_NAMES = ("fmax_bp", "fmax_cc", "fmax_mf")
+PROTOCOL_METRICS: dict[str, frozenset[str]] = {
+    "ec": frozenset(EC_METRIC_NAMES),
+    "go": frozenset(GO_METRIC_NAMES),
+}
 
 
 def normalize_embeddings(vectors: torch.Tensor) -> torch.Tensor:
@@ -143,7 +148,8 @@ def validate_retrieval_pipeline(*, num_processes: int) -> None:
         raise ValueError("Retrieval evaluation requires a single process")
 
 
-def validate_retrieval_config(config: EvaluationConfig, *, task_name: str) -> None:
+def validate_retrieval_config(config: EvaluationConfig) -> None:
+    task_name = "retrieval"
     steps = config.steps
     tune = steps.tune
     if config.workspace.task_type != task_name:
@@ -170,12 +176,13 @@ def validate_retrieval_config(config: EvaluationConfig, *, task_name: str) -> No
         raise ValueError(f"{task_name} does not support test_subsets")
     if steps.score.bootstrap_enabled:
         raise ValueError(f"{task_name} does not support bootstrap resampling")
-    expected_metrics = (
-        {"ec_accuracy"} if task_name == "retrieval_ec" else {"BP", "CC", "MF"}
-    )
-    if steps.score.metrics is not None and set(steps.score.metrics) != expected_metrics:
+    if steps.score.metrics is not None and frozenset(steps.score.metrics) not in (
+        PROTOCOL_METRICS["ec"],
+        PROTOCOL_METRICS["go"],
+    ):
         raise ValueError(
-            f"{task_name} reports fixed metrics {sorted(expected_metrics)}"
+            f"{task_name} reports fixed protocol metrics: "
+            f"{sorted(EC_METRIC_NAMES)} (EC) or {sorted(GO_METRIC_NAMES)} (GO)"
         )
     if tune.hyperparameter_search.enabled or tune.refit_on_train_validation:
         raise ValueError(f"{task_name} does not fit or tune a probe")
@@ -209,29 +216,37 @@ def validate_retrieval_config(config: EvaluationConfig, *, task_name: str) -> No
         raise ValueError(f"{task_name} requires frozen sequence embeddings")
     if steps.prepare.embedding_cache.pooling != "mean":
         raise ValueError(f"{task_name} requires mean-pooled embeddings")
+    if steps.prepare.embedding_cache.layers not in (None, [-1]):
+        raise ValueError(f"{task_name} requires final-layer ([-1]) embeddings")
     if steps.prepare.embedding_cache.dtype != "float32":
         raise ValueError(f"{task_name} requires float32 embeddings")
+    if steps.prepare.embedding_cache.autocast_dtype != "float32":
+        raise ValueError(f"{task_name} requires float32 autocast_dtype")
     if steps.prepare.embedding_cache.normalize_before_pooling:
         raise ValueError(
             f"{task_name} L2-normalizes final pooled embeddings, not token states"
         )
 
 
+def _protocol_files(protocol: str) -> list[str]:
+    files = ["validation_homology.parquet", "test_homology.parquet"]
+    if protocol == "go":
+        files.append("scoring_inputs.json.gz")
+    return files
+
+
 def resolve_protocol_dir(
     source: str | Path,
     *,
-    task_name: str,
     config_name: str | None = None,
     revision: str | None = None,
 ) -> Path:
     """Resolve local protocol sidecars, downloading Hub sidecars when needed."""
     path = Path(source).expanduser()
     if path.is_dir():
-        candidates = [
-            path / "protocol",
-            path / task_name / "protocol",
-            path / (config_name or task_name) / "protocol",
-        ]
+        candidates = [path / "protocol"]
+        if config_name is not None:
+            candidates.append(path / config_name / "protocol")
         for candidate in candidates:
             if candidate.is_dir():
                 return candidate
@@ -247,14 +262,13 @@ def resolve_protocol_dir(
     kwargs = {"repo_id": str(source), "repo_type": "dataset"}
     if revision is not None:
         kwargs["revision"] = revision
-    prefixes = [
-        f"{task_name}/protocol",
-        f"{config_name or task_name}/protocol",
-        "protocol",
-    ]
+    prefixes: list[str] = []
+    if config_name is not None:
+        prefixes.append(f"{config_name}/protocol")
+    prefixes.append("protocol")
     for prefix in prefixes:
         try:
-            manifest = hf_hub_download(
+            manifest_path = hf_hub_download(
                 filename=f"{prefix}/manifest.json",
                 **kwargs,
             )
@@ -264,10 +278,13 @@ def resolve_protocol_dir(
             if not isinstance(exc, EntryNotFoundError):
                 raise
             continue
-        protocol_dir = Path(manifest).parent
-        files = ["validation_homology.parquet", "test_homology.parquet"]
-        if task_name == "retrieval_go":
-            files.append("scoring_inputs.json.gz")
+        protocol_dir = Path(manifest_path).parent
+        manifest = json.loads(Path(manifest_path).read_text())
+        protocol = manifest.get("task")
+        if protocol not in PROTOCOL_METRICS:
+            raise ValueError(
+                f"Unknown retrieval protocol '{protocol}' in {protocol_dir}"
+            )
         # Pin subsequent files to the revision resolved for the manifest.
         snapshot = next(
             (
@@ -278,7 +295,7 @@ def resolve_protocol_dir(
             None,
         )
         pinned = {**kwargs, "revision": snapshot or revision}
-        for filename in files:
+        for filename in _protocol_files(protocol):
             hf_hub_download(filename=f"{prefix}/{filename}", **pinned)
         return protocol_dir
     raise FileNotFoundError(
@@ -286,14 +303,12 @@ def resolve_protocol_dir(
     )
 
 
-def load_protocol(protocol_dir: Path, task_name: str) -> dict:
-    manifest = json.loads((protocol_dir / "manifest.json").read_text())
-    if manifest.get("task") != task_name.removeprefix("retrieval_"):
-        raise ValueError(f"Protocol task mismatch in {protocol_dir}")
-    files = ["validation_homology.parquet", "test_homology.parquet"]
-    if task_name == "retrieval_go":
-        files.append("scoring_inputs.json.gz")
-    for filename in files:
+def load_protocol(protocol_dir: Path) -> dict[str, Any]:
+    manifest: dict[str, Any] = json.loads((protocol_dir / "manifest.json").read_text())
+    protocol = manifest.get("task")
+    if protocol not in PROTOCOL_METRICS:
+        raise ValueError(f"Unknown retrieval protocol '{protocol}' in {protocol_dir}")
+    for filename in _protocol_files(protocol):
         expected = manifest["files"][filename]
         digest = hashlib.sha256()
         with (protocol_dir / filename).open("rb") as stream:

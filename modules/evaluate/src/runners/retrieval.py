@@ -47,6 +47,7 @@ from modules.evaluate.src.tasks.retrieval_go import (
     score_fmax,
 )
 from modules.evaluate.src.tasks.retrieval_protocol import (
+    PROTOCOL_METRICS,
     load_homology,
     load_protocol,
     rank_cosine,
@@ -301,11 +302,19 @@ def run_retrieval_evaluation(
 
     protocol_dir = resolve_protocol_dir(
         source,
-        task_name=workspace.task_type,
         config_name=workspace.config.dataset_config_name,
         revision=workspace.config.dataset_revision,
     )
-    manifest = load_protocol(protocol_dir, workspace.task_type)
+    manifest = load_protocol(protocol_dir)
+    protocol = manifest["task"]
+    expected_metrics = PROTOCOL_METRICS[protocol]
+    if (
+        config.steps.score.metrics is not None
+        and frozenset(config.steps.score.metrics) != expected_metrics
+    ):
+        raise ValueError(
+            f"Retrieval protocol '{protocol}' reports fixed metrics {sorted(expected_metrics)}"
+        )
     identity = config.steps.retrieval.identity
     if identity is None:
         identity = manifest["default_identity_threshold"]
@@ -382,7 +391,7 @@ def run_retrieval_evaluation(
     gallery_ids = list(gallery["id"])
     gallery_labels = [list(value) for value in gallery["labels"]]
 
-    if workspace.task_type == "retrieval_ec":
+    if protocol == "ec":
         all_scores, split_predictions = _evaluate_ec_splits(
             dataset,
             protocol_dir,
@@ -423,13 +432,17 @@ def run_retrieval_evaluation(
     test_predictions_path: Path | None = None
     if config.steps.predict.persist_to_disk:
         for split, frame in split_predictions.items():
-            path = write_parquet(frame, workspace.run_root / f"{split}_predictions.parquet")
+            path = write_parquet(
+                frame, workspace.run_root / f"{split}_predictions.parquet"
+            )
             if split == "test":
                 test_predictions_path = path
 
     predict = PredictOutput(
         metadata=metadata,
-        predictions=split_predictions.get("test", pl.DataFrame(schema={"id": pl.String})),
+        predictions=split_predictions.get(
+            "test", pl.DataFrame(schema={"id": pl.String})
+        ),
         predictions_path=test_predictions_path,
         config=config.steps.predict.model_dump(mode="json"),
     )

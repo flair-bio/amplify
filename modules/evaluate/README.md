@@ -173,6 +173,7 @@ multiple evaluations; avoid simultaneous cache refreshes for the same inputs.
 | `contact_prediction` | Residue-pair contact scores using the fixed CASP protocol |
 | `pseudo_perplexity` | A zero-shot masked-residue score |
 | `calibration` | Zero-shot agreement with homolog amino-acid profiles |
+| `retrieval` | Nearest-neighbor EC and GO annotation retrieval using fixed homology-filtered protocols |
 
 Pseudo-perplexity and calibration require `evaluate_as_is`; their task overlays
 configure this automatically. ProteinGym uses assay-specific workflows rather
@@ -336,6 +337,27 @@ Reports include per-unit `unit_scores.parquet` and hierarchical
 Protocol implementations are in [contact fitting](src/trainers/contact.py),
 [contact task semantics](src/tasks/contact_prediction.py), and
 [contact metrics](src/metrics/contact_metrics.py).
+
+### Retrieval (`retrieval_ec` and `retrieval_go` datasets)
+
+The `retrieval` task evaluates frozen final-layer mean-pooled embeddings with
+homology-filtered cosine k-NN retrieval on the `retrieval_ec` (`ec_accuracy`)
+and `retrieval_go` (`fmax_bp`, `fmax_cc`, `fmax_mf`) datasets:
+
+```bash
+uv run python -m modules.evaluate.src.run_evaluate \
+    modules/evaluate/configs/config.yaml \
+    modules/evaluate/configs/models/amplify_120m.yaml \
+    modules/evaluate/configs/datasets/retrieval_ec.yaml \
+    workspace.run_id=retrieval-ec \
+    seed=0
+```
+
+Retrieval runs require **one process** and protocol sidecar files (homology
+tables and scoring inputs) resolved alongside the dataset. Override `k` or the
+sequence-identity cutoff via `steps.retrieval.k` and `steps.retrieval.identity`
+within the values supported by the dataset's `protocol.json`. Generic HPO,
+refitting, controls, and bootstrap are rejected by the fixed protocol.
 
 ### Layerwise linear probes
 

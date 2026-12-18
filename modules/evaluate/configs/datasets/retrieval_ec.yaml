@@ -3,7 +3,7 @@ workspace:
   dataset_repo_id: flair-bio/evaluation-suite
   dataset_config_name: retrieval_ec
   dataset_revision: null
-  default_task_type: retrieval_ec
+  default_task_type: retrieval
   target_type: categorical
   label_format: retrieval_labels
   num_labels: null

@@ -1,7 +1,7 @@
 tf32: false
 
 workspace:
-  task_type: retrieval_ec
+  task_type: retrieval
 
 steps:
   mode: evaluate_as_is
@@ -30,5 +30,4 @@ steps:
     controls: []
     baselines: []
   score:
-    metrics: [ec_accuracy]
     bootstrap_enabled: false

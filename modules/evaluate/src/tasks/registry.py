@@ -10,8 +10,7 @@ from modules.evaluate.src.tasks.base import FlatTask
 _TASKS = {
     "calibration": "CalibrationTask",
     "pseudo_perplexity": "PseudoPerplexityTask",
-    "retrieval_ec": None,
-    "retrieval_go": None,
+    "retrieval": None,
     "sequence_classification": "SequenceClassificationTask",
     "sequence_multilabel_classification": "SequenceMultilabelClassificationTask",
     "sequence_regression": "SequenceRegressionTask",

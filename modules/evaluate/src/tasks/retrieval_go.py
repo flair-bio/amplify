@@ -5,59 +5,22 @@ from __future__ import annotations
 import gzip
 import heapq
 import json
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
 
-from modules.evaluate.src.tasks.retrieval_protocol import (
-    excluded_targets,
-    rank_cosine,
-    validate_retrieval_config,
-    validate_retrieval_dataset_config,
-)
-
-if TYPE_CHECKING:
-    from modules.evaluate.src.config import EvaluationConfig
-
-name = "retrieval_go"
-fixed_protocol = True
-uses_predictor_identity = False
-dataset_baselines: frozenset[str] = frozenset()
-default_metric_names = ("BP", "CC", "MF")
+from modules.evaluate.src.tasks.retrieval_protocol import excluded_targets, rank_cosine
 
 GO_ASPECTS = {
-    "biological_process": "BP",
-    "cellular_component": "CC",
-    "molecular_function": "MF",
+    "biological_process": "fmax_bp",
+    "cellular_component": "fmax_cc",
+    "molecular_function": "fmax_mf",
 }
 THRESHOLDS = np.arange(0.01, 1.0, 0.01)
-
-
-def default_metrics() -> list[str]:
-    return list(default_metric_names)
-
-
-def validate_metric_names(metric_names: Sequence[str]) -> None:
-    unknown = sorted(set(metric_names) - set(default_metric_names))
-    if unknown:
-        raise KeyError(
-            f"Unknown metric(s) {unknown} for task_type='{name}'. "
-            f"Available metrics: {sorted(default_metric_names)}."
-        )
-
-
-def validate_dataset_config(
-    target_type: str, label_format: str, dataset_name: str
-) -> None:
-    validate_retrieval_dataset_config(name, target_type, label_format, dataset_name)
-
-
-def validate_config(config: EvaluationConfig) -> None:
-    validate_retrieval_config(config, task_name=name)
 
 
 def load_scoring_inputs(path: str | Path) -> dict[str, Any]:
@@ -136,9 +99,11 @@ def go_predictions(
             for namespace, index in sorted(
                 specific, key=lambda x: scoring_inputs["aspects"][x[0]]["terms"][x[1]]
             ):
-                yield query_ids[query], scoring_inputs["aspects"][namespace]["terms"][
-                    index
-                ], predictions[(namespace, index)]
+                yield (
+                    query_ids[query],
+                    scoring_inputs["aspects"][namespace]["terms"][index],
+                    predictions[(namespace, index)],
+                )
             query += 1
 
 
