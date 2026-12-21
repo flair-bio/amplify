@@ -52,6 +52,7 @@ dataset's `targets`.
 | `contact_prediction` | Which residue pairs touch | `[[3, 17], [5, 40], …]` | Positive pairs only; other valid pairs at separation ≥ 6 are negatives |
 | `pseudo_perplexity` | Nothing (zero-shot) | none | Each residue is masked in turn and the model scores the original amino acid |
 | `calibration` | Homolog profile (zero-shot) | `[[12, f_A, …, f_Y, is_t, bin, fold, in_balanced, in_high_nt, consensus_mask], …]` | One entry per scored site: position, 20 homolog frequencies and site fields; `label_format: consensus_profile` |
+| `retrieval` | Nearest-neighbor EC or GO annotations (zero-shot) | `["2.7.11.1"]` or `["GO:0005524", …]` | Protein annotations in `labels` with `gallery`/`validation`/`test` splits and protocol sidecars; `label_format: retrieval_labels` |
 
 **Why each task matters.** Each task tests a different kind of knowledge a
 protein language model should pick up from sequence alone:
@@ -116,6 +117,7 @@ metrics.
 | AMPLIFY / UR100P | `uniprot_ur100p_test` | `pseudo_perplexity` | Not applicable | Pseudo-perplexity |
 | Any sequence dataset | MLM models with a mask token | `pseudo_perplexity` | Not applicable | Pseudo-perplexity |
 | omicMSA homolog profiles | `omicmsa_calibration` (test split only) | `calibration` | Not applicable | Calibration agreement for T, NT, high-NT |
+| Retrieval benchmarks | `retrieval_ec`, `retrieval_go` | `retrieval` | Fixed protocol; no HPO | `ec_accuracy` (`retrieval_ec`); `fmax_bp`, `fmax_cc`, `fmax_mf` (`retrieval_go`) |
 | ProteinGym | 4 assay tracks | Assay-specific workflows | Per-assay | Spearman (DMS), AUC (clinical) |
 
 ProteinGym uses the shared `run_evaluate.py` entry point with its own workflow

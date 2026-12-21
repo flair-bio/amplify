@@ -103,6 +103,12 @@ def load_raw_evaluation_dataset(
             match = re.fullmatch(r"(.+)-\d+-of-\d+\.parquet", file.name)
             if match is not None:
                 files.setdefault(match[1], []).append(str(file))
+        if not files and config_name is not None:
+            task_dir = path / config_name
+            for file in sorted((task_dir / "data").glob("*.parquet")):
+                match = re.fullmatch(r"(.+)-\d+-of-\d+\.parquet", file.name)
+                if match is not None:
+                    files.setdefault(match[1], []).append(str(file))
     if files:
         dataset = load_dataset("parquet", data_files=files, **kwargs)
     else:
