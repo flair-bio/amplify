@@ -9,7 +9,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-from post_train_fixtures import BASE_VOCAB, feature_columns
+from post_train_fixtures import BASE_VOCAB
 
 torch.set_num_threads(2)
 root = Path(sys.argv[2])
@@ -18,7 +18,6 @@ output = root / "output"
 vocab = BASE_VOCAB[1:] + BASE_VOCAB[:1] + ["<extra>"] if sys.argv[3] == "single" else BASE_VOCAB
 token_ids = {token: index for index, token in enumerate(vocab)}
 dimension = 7
-features = [f"latent_{i}" for i in range(dimension)] if sys.argv[3] == "single" else feature_columns(dimension)
 length = 8 if sys.argv[3] == "single" else 64
 probe = torch.tensor([[token_ids[token] for token in ("<bos>", "A", "M", "L", "<eos>")]])
 attention = torch.ones_like(probe, dtype=torch.bool)
@@ -64,40 +63,54 @@ def build():
             (checkpoint / name).unlink()
     (checkpoint / "unrelated.py").write_text("raise RuntimeError('Not a checkpoint dependency')\n")
     data = root / "data"
-    data.mkdir()
-    rows = []
+    (data / "train").mkdir(parents=True)
+    (data / "validation").mkdir(parents=True)
     rng = np.random.default_rng(42)
-    for i in range(65):
-        sequence = "A" * (length - 4) + "".join("ACDEFGHIKLMNPQRSTVWY"[(i // 20**j) % 20] for j in range(4))
-        path = data / f"{i}.parquet"
-        row = {
-            "id": f"fixture-{i:03d}", "protein_id": str(i), "chain": "A", "source": "atlas",
-            "split": "train" if i < 64 else "validation", "sequence": sequence,
-            "residue_ids": [f"{j + 1}:" for j in range(length)],
-            "embedding_file": path.name,
-        }
-        values = rng.standard_normal((length, dimension)).astype(np.float32)
+    emb_type = pa.list_(pa.list_(pa.float32(), dimension))
+
+    def write_shard(split, indices, shard_path):
+        rows = []
+        for i in indices:
+            sequence = "A" * (length - 4) + "".join(
+                "ACDEFGHIKLMNPQRSTVWY"[(i // 20**j) % 20] for j in range(4)
+            )
+            values = rng.standard_normal((length, dimension)).astype(np.float32)
+            rows.append({
+                "order_index": i,
+                "id": f"fixture-{i:03d}",
+                "protein_id": str(i),
+                "chain": "A",
+                "source": "atlas",
+                "split": split,
+                "sequence": sequence,
+                "length": length,
+                "residue_ids": [f"{j + 1}:" for j in range(length)],
+                "cluster_id": None,
+                "embeddings": values.tolist(),
+            })
         table = pa.table({
-            "record_id": pa.array([row["id"]] * length),
-            **{name: pa.array([row.get(name)] * length, type=pa.string())
-               for name in ("protein_id", "chain", "source", "split", "cluster_id")},
-            "residue_index": pa.array(np.arange(length, dtype=np.int32)),
-            "residue_id": pa.array(row["residue_ids"]),
-            "amino_acid": pa.array(list(sequence)),
-            **{name: pa.array(values[:, j]) for j, name in enumerate(features)},
-        }).replace_schema_metadata({
-            b"embedding_format": b"residue-by-dimension-float32",
-            b"embedding_dimension": str(dimension).encode(),
+            "order_index": pa.array([r["order_index"] for r in rows], type=pa.int64()),
+            "id": pa.array([r["id"] for r in rows], type=pa.string()),
+            "protein_id": pa.array([r["protein_id"] for r in rows], type=pa.string()),
+            "chain": pa.array([r["chain"] for r in rows], type=pa.string()),
+            "source": pa.array([r["source"] for r in rows], type=pa.string()),
+            "split": pa.array([r["split"] for r in rows], type=pa.string()),
+            "sequence": pa.array([r["sequence"] for r in rows], type=pa.large_string()),
+            "length": pa.array([r["length"] for r in rows], type=pa.int32()),
+            "residue_ids": pa.array([r["residue_ids"] for r in rows], type=pa.list_(pa.string())),
+            "cluster_id": pa.array([r["cluster_id"] for r in rows], type=pa.string()),
+            "embeddings": pa.array([r["embeddings"] for r in rows], type=emb_type),
         })
-        pq.write_table(table, path)
-        rows.append(row)
+        pq.write_table(table, shard_path)
+
+    write_shard("train", range(32), data / "train" / "part-00000.parquet")
+    write_shard("train", range(32, 64), data / "train" / "part-00001.parquet")
+    write_shard("validation", [64], data / "validation" / "part-00000.parquet")
     (data / "dataset.json").write_text(json.dumps({
         "metadata": {
-            "embedding_format": "parquet_per_protein_v1",
-            "embedding_schema": {"feature_columns": features},
+            "embedding_format": "sharded_parquet",
             "preparation_note": "producer provenance is preserved",
         },
-        "records": rows,
     }))
 
 

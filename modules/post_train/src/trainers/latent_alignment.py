@@ -11,8 +11,7 @@ from tqdm.auto import tqdm
 
 from modules.post_train.src.config import MLMConfig, TrainingConfig
 from modules.post_train.src.dataset.collator import Batch, collate_records
-from modules.post_train.src.dataset.manifest import Record
-from modules.post_train.src.dataset.sharded import ShardedDataset, ShardedRecord
+from modules.post_train.src.dataset.sharded import Record, ShardedDataset
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.model.tokenization import Vocabulary
 from modules.post_train.src.trainers.losses import (
@@ -208,7 +207,7 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
 @torch.no_grad()
 def validate(
     model: AlignmentModel,
-    records: Sequence[Record | ShardedRecord] | ShardedDataset,
+    records: Sequence[Record] | ShardedDataset,
     seed: int,
     device: torch.device,
     *,
@@ -227,14 +226,13 @@ def validate(
     rng = capture_rng(device)
     model.eval()
     generator = torch.Generator().manual_seed(seed)
-    stream: Iterator[Record | ShardedRecord]
+    stream: Iterator[Record]
     if isinstance(records, ShardedDataset):
         total_proteins = records.val_count
         stream = records.iter_split("validation", batch_size=microbatch_size)
     else:
-        ordered = sorted(records, key=lambda row: (row.source, row.id))
-        total_proteins = len(ordered)
-        stream = iter(ordered)
+        total_proteins = len(records)
+        stream = iter(records)
     per_source: dict[str, list[float]] = {}
     latent_sum, correct, aligned = 0.0, 0, 0
     try:

@@ -225,19 +225,21 @@ def test_lora_starts_from_student_trains_only_adapters_and_merges():
 
 
 @pytest.mark.parametrize("mask_probability", [0.15, 1.0])
-def test_validation_is_fixed_and_preserves_rng_and_mode(prepared_factory, vocabulary, mask_probability):
-    manifest, _, _ = prepared_factory()
-    from modules.post_train.src.dataset.manifest import load_manifest
+def test_validation_is_fixed_and_preserves_rng_and_mode(sharded_factory, vocabulary, mask_probability):
+    from modules.post_train.src.config import DatasetConfig
+    from modules.post_train.src.dataset.sharded import load_dataset
 
-    validation = load_manifest(manifest).validation
+    root, _, _ = sharded_factory(train_lengths=(64,), val_lengths=(65, 66), dimension=7, train_shards=1)
+    data = load_dataset(DatasetConfig(path=str(root)))
+    validation = list(data.iter_split("validation", batch_size=2))
     model = AlignmentModel(TinyStudent(), teacher_dim=7).train()
     mlm = MLMConfig(mask_probability=mask_probability)
     seed_everything(91)
     rng = capture_rng(torch.device("cpu"))
-    first = validate(model, validation, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
+    first = validate(model, data, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
     assert model.training
     assert_rng_equal(rng, capture_rng(torch.device("cpu")))
-    assert first == validate(model, validation, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
+    assert first == validate(model, data, 17, torch.device("cpu"), vocabulary=vocabulary, mlm=mlm)
     assert first["masked_residues"] > 0
     assert first["proteins"] == len(validation)
     assert first["aligned_residues"] == sum(len(row.sequence) for row in validation)
@@ -253,15 +255,16 @@ def test_validation_is_fixed_and_preserves_rng_and_mode(prepared_factory, vocabu
 
 
 @pytest.mark.parametrize("pool_proteins,microbatch_size", [(1, 1), (2, 1), (2, 2)])
-def test_validation_latent_matches_direct_pools(prepared_factory, vocabulary, pool_proteins, microbatch_size):
-    manifest, _, _ = prepared_factory(lengths=(64, 5, 9))
+def test_validation_latent_matches_direct_pools(sharded_factory, vocabulary, pool_proteins, microbatch_size):
+    from modules.post_train.src.config import DatasetConfig
     from modules.post_train.src.dataset.collator import collate_records
-    from modules.post_train.src.dataset.manifest import load_manifest
+    from modules.post_train.src.dataset.sharded import load_dataset
 
-    validation = load_manifest(manifest).validation
+    root, _, _ = sharded_factory(train_lengths=(64,), val_lengths=(5, 9), dimension=7, train_shards=1)
+    data = load_dataset(DatasetConfig(path=str(root)))
+    ordered = list(data.iter_split("validation", batch_size=2))
     seed_everything(5)
     model = AlignmentModel(TinyStudent(), teacher_dim=7).eval()
-    ordered = sorted(validation, key=lambda row: (row.source, row.id))
     loss, correct, residues = 0.0, 0, 0
     with torch.no_grad():
         for begin in range(0, len(ordered), pool_proteins):
@@ -276,13 +279,12 @@ def test_validation_latent_matches_direct_pools(prepared_factory, vocabulary, po
             correct += int((logits.argmax(dim=-1) == target).sum())
             residues += len(logits)
     metrics = validate(
-        model, validation, 17, torch.device("cpu"), vocabulary=vocabulary,
+        model, data, 17, torch.device("cpu"), vocabulary=vocabulary,
         pool_proteins=pool_proteins, microbatch_size=microbatch_size, anchor_chunk_size=3,
     )
     assert metrics["aligned_residues"] == residues
     assert metrics["latent"] == pytest.approx(loss / residues, rel=1e-5)
     if microbatch_size == pool_proteins:
-        # Homopolymer fixtures tie in argmax, so only identical batching is bitwise comparable.
         assert metrics["retrieval_accuracy"] == correct / residues
 
 
@@ -333,10 +335,10 @@ def test_cached_backward_handles_partial_final_batch_and_pool():
 
 def test_validate_streams_sharded_dataset(sharded_factory, vocabulary):
     from modules.post_train.src.config import DatasetConfig
-    from modules.post_train.src.dataset.sharded import load_data_source
+    from modules.post_train.src.dataset.sharded import load_dataset
 
     root, _, _ = sharded_factory(train_lengths=(6, 7), val_lengths=(5, 6, 7), dimension=7, train_shards=1)
-    data = load_data_source(DatasetConfig(path=str(root)))
+    data = load_dataset(DatasetConfig(path=str(root)))
     val_records = list(data.iter_split("validation", batch_size=1))
     seed_everything(9)
     model = AlignmentModel(TinyStudent(), teacher_dim=7).eval()

@@ -106,8 +106,8 @@ forward and roughly halves the compute per update.
 
 Training runs for `training.epochs` passes over the training split (default 1);
 any remainder smaller than `training.batch_size` is kept as a partial final batch
-rather than dropped. For sharded datasets, epoch 1 replays the frozen `order_index`
-order and subsequent epochs reshuffle; per-protein manifests reshuffle every epoch.
+rather than dropped. Epoch 1 replays the frozen `order_index` order and subsequent
+epochs reshuffle deterministically.
 To train for a fixed number of updates instead, set `training.max_steps`, which
 overrides `training.epochs`. Set `training.checkpoint_steps` to export additional
 evaluable student checkpoints (`step_<N>/amplify/`) at chosen optimizer updates.
@@ -235,10 +235,9 @@ longest actual sequence plus those two tokens. Inputs are never cropped.
 
 ### Embedding dataset
 
-Two precomputed formats are auto-detected from `dataset.path` (local directory or
-Hugging Face Hub dataset ID):
-
-1. **Sharded Parquet (recommended for full-scale runs, e.g. 76,800 proteins):**
+Precomputed embeddings are stored as sharded Parquet files (either a local
+directory or a Hugging Face Hub dataset ID cached locally via
+`snapshot_download`):
 
 ```text
 dataset.json              # optional metadata recorded in run.json
@@ -251,26 +250,10 @@ increasing per split), `id`, `source`, `split` (`"train"` or `"validation"`),
 `sequence` (`large_string` or `string`), `length` (`int32`), and `embeddings`
 (`list<fixed_size_list<float32, D>>`, shape `[length, D]`). Startup validates
 schemas and metadata without loading all embeddings into RAM; training and
-validation stream shards lazily (directly over `HfFileSystem` for Hub IDs).
+validation stream shards lazily from disk.
 
-2. **Per-protein Parquet manifest (`parquet_per_protein_v1`):**
-
-```text
-dataset.json
-embeddings/
-  protein-a.parquet
-  protein-b.parquet
-  ...
-```
-
-The manifest contains `metadata` and `records`. Each file contains one row per
-residue, row-identity columns and float32 embedding features.
-`metadata.embedding_schema.feature_columns` defines their order and dimension.
-Every file is checked at startup, so a bad file stops the run before training.
-
-Teacher details in `metadata.structural_teacher` are optional provenance, not
-training settings. No teacher identity is required.
-Original dataset metadata is preserved in the run's provenance.
+Original dataset metadata in `dataset.json` (when present) is preserved in the
+run's provenance.
 
 Training IDs and sequences must be unique, and train/validation splits must be
 nonempty and sequence-disjoint. Input validation does not establish biological
