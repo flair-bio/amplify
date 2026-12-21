@@ -284,3 +284,135 @@ def test_validation_latent_matches_direct_pools(prepared_factory, vocabulary, po
     if microbatch_size == pool_proteins:
         # Homopolymer fixtures tie in argmax, so only identical batching is bitwise comparable.
         assert metrics["retrieval_accuracy"] == correct / residues
+
+
+def test_cached_backward_handles_partial_final_batch_and_pool():
+    # 5 microbatches with pool_microbatches=2 -> pools of sizes (2, 2, 1).
+    alignment = AlignmentConfig(loss="infonce", loss_weight=0.5)
+    seed_everything(31)
+    cached_model = AlignmentModel(TinyStudent(), alignment, teacher_dim=1024).double().train()
+    direct_model = copy.deepcopy(cached_model)
+    batches = [toy_batch(length=4 + (idx % 3)) for idx in range(5)]
+
+    # Direct reference: three pools (2, 2, 1), matching dense RNG order.
+    seed_everything(471)
+    outputs = [forward(direct_model, batch, mlm=False) for batch in batches]
+    count = sum(int((batch["mlm_labels"] != -100).sum()) for batch in batches)
+    mlm_loss = torch.zeros((), dtype=torch.float64)
+    for batch in batches:
+        logits = forward(direct_model, batch, align=False)["mlm_logits"]
+        kept = batch["mlm_labels"] != -100
+        mlm_loss = mlm_loss + F.cross_entropy(logits[kept], batch["mlm_labels"][kept], reduction="sum")
+    mlm_loss = mlm_loss / max(1, count)
+    total_residues = sum(len(output["sequence"]) for output in outputs)
+    latent = mlm_loss.new_zeros(())
+    for begin in range(0, len(outputs), 2):
+        sequence = torch.cat([output["sequence"] for output in outputs[begin:begin + 2]])
+        structure = torch.cat([output["structure"] for output in outputs[begin:begin + 2]])
+        logits = direct_model.logit_scale.exp() * (sequence @ structure.T)
+        target = torch.arange(len(sequence))
+        pool_loss = (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
+        latent = latent + (len(sequence) / total_residues) * pool_loss
+    (1.0 * mlm_loss + alignment.loss_weight * latent).backward()
+
+    seed_everything(471)
+    cached = cached_backward(
+        cached_model,
+        batches,
+        2,
+        mlm_weight=1.0,
+        anchor_chunk_size=3,
+        verify_replay=True,
+    )
+
+    assert cached["mlm"] == pytest.approx(float(mlm_loss.detach()), rel=1e-6)
+    assert cached["latent"] == pytest.approx(float(latent.detach()), rel=1e-6)
+    for (name, p_cached), (_, p_direct) in zip(cached_model.named_parameters(), direct_model.named_parameters()):
+        torch.testing.assert_close(p_cached.grad, p_direct.grad, rtol=1e-5, atol=1e-6, msg=name)
+
+
+def test_validate_streams_sharded_dataset(sharded_factory, vocabulary):
+    from modules.post_train.src.config import DatasetConfig
+    from modules.post_train.src.dataset.sharded import load_data_source
+
+    root, _, _ = sharded_factory(train_lengths=(6, 7), val_lengths=(5, 6, 7), dimension=7, train_shards=1)
+    data = load_data_source(DatasetConfig(path=str(root)))
+    val_records = list(data.iter_split("validation", batch_size=1))
+    seed_everything(9)
+    model = AlignmentModel(TinyStudent(), teacher_dim=7).eval()
+    streamed = validate(
+        model, data, 17, torch.device("cpu"), vocabulary=vocabulary,
+        pool_proteins=2, microbatch_size=1, anchor_chunk_size=3,
+    )
+    direct = validate(
+        model, val_records, 17, torch.device("cpu"), vocabulary=vocabulary,
+        pool_proteins=2, microbatch_size=1, anchor_chunk_size=3,
+    )
+    assert streamed["aligned_residues"] == direct["aligned_residues"]
+    assert streamed["latent"] == pytest.approx(direct["latent"], rel=1e-5)
+    assert streamed["mlm"] == pytest.approx(direct["mlm"], rel=1e-5)
+
+
+def test_runner_sharded_checkpoint_steps_partial_batch_and_failed_status(
+    sharded_factory, tmp_path,
+):
+    import json
+    from unittest.mock import patch
+    from post_train_fixtures import write_tokenizer
+
+    from modules.post_train.src.config import PostTrainingConfig
+    from modules.post_train.src.runners import latent_alignment
+
+    root, _, _ = sharded_factory(train_lengths=(6, 7, 8, 9, 10), val_lengths=(5, 6), dimension=7)
+    student_dir = write_tokenizer(tmp_path / "fake_student")
+    output = tmp_path / "run_out"
+    config = PostTrainingConfig.model_validate({
+        "student": {"checkpoint": str(student_dir)},
+        "dataset": {"path": str(root)},
+        "output_dir": str(output),
+        "alignment": {"projection_dim": 8, "pool_proteins": 2},
+        "training": {
+            "device": "cpu",
+            "epochs": 1,
+            "batch_size": 4,
+            "microbatch_size": 1,
+            "validation_interval": 10,
+            "checkpoint_steps": [1],
+        },
+    })
+
+    def fake_load_student(checkpoint, device, **_kwargs):
+        return TinyStudent().to(device)
+
+    def fake_export(model, checkpoint, destination):
+        target = destination / "amplify"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "weights.txt").write_text("ok")
+        return target
+
+    with patch.object(latent_alignment, "load_student", side_effect=fake_load_student), \
+            patch.object(latent_alignment, "export_student", side_effect=fake_export):
+        record = latent_alignment.run(config)
+
+    assert record["status"] == "completed"
+    assert record["provenance"]["dataset_metadata"]["teacher_model"] == "MiAE-L"
+    assert record["results"]["training"]["steps"] == 2  # ceil(5 / 4) = 2 (batch 4 + partial batch 1)
+    assert record["results"]["training"]["dropped_proteins_per_epoch"] == 0
+    assert (output / "step_1" / "amplify" / "weights.txt").is_file()
+    assert (output / "amplify" / "weights.txt").is_file()
+    assert [entry["step"] for entry in record["checkpoints"]] == [1, 2]
+    assert [entry["path"] for entry in record["checkpoints"]] == [
+        str(output / "step_1" / "amplify"),
+        str(output / "amplify"),
+    ]
+
+    # Verify failed status is recorded in run.json when training raises.
+    fail_out = tmp_path / "fail_out"
+    fail_config = config.model_copy(update={"output_dir": fail_out})
+    with patch.object(latent_alignment, "load_student", side_effect=fake_load_student), \
+            patch.object(latent_alignment, "cached_backward", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            latent_alignment.run(fail_config)
+    saved = json.loads((fail_out / "run.json").read_text())
+    assert saved["status"] == "failed"
+    assert saved["failure"] == {"type": "RuntimeError", "message": "boom"}

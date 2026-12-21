@@ -12,6 +12,7 @@ from modules.core.utils.config_loader import load_and_parse
 from modules.post_train.src.config import DatasetConfig, MLMConfig, PostTrainingConfig
 from modules.post_train.src.dataset.collator import collate_records
 from modules.post_train.src.dataset.manifest import load_dataset, load_embeddings, load_manifest
+from modules.post_train.src.dataset.sharded import ShardedDataset, load_data_source
 
 
 @pytest.mark.parametrize("changes", [
@@ -41,11 +42,34 @@ def test_rejects_manifest_outside_dataset():
         DatasetConfig(path="org/data", manifest_file="../data.json")
 
 
-def test_recipe_uses_one_full_batch_pool():
+@pytest.mark.parametrize("bad_steps", [[0], [-1], [5, 5], [10, 5]])
+def test_invalid_checkpoint_steps(bad_steps):
+    with pytest.raises(ValidationError):
+        PostTrainingConfig(
+            student={"checkpoint": "/unused/student"},
+            dataset={"path": "/unused/data"},
+            output_dir="/unused/output",
+            training={"checkpoint_steps": bad_steps},
+        )
+
+
+def test_default_recipe_matches_ablation_winners():
     recipe = load_and_parse(
         "modules/post_train/configs/config.yaml", PostTrainingConfig,
     )
-    assert recipe.alignment.pool_proteins == recipe.training.batch_size
+    assert recipe.training.batch_size == 1024
+    assert recipe.alignment.pool_proteins == 512
+    assert recipe.alignment.loss == "infonce"
+    assert recipe.alignment.loss_weight == 0.5
+    assert recipe.alignment.projection_dim == 512
+    assert recipe.alignment.initial_temperature == 0.07
+    assert recipe.mlm.loss_weight == 1.0
+    assert recipe.mlm.mask_probability == 0.10
+    assert recipe.training.encoder_lr == 5e-5
+    assert recipe.training.epochs == 1
+    assert recipe.training.max_steps is None
+    assert recipe.training.checkpoint_steps == []
+    assert recipe.lora.enabled is False
 
 
 def test_yaml_accepts_nondefault_pool_and_recipe():
@@ -251,3 +275,136 @@ def test_missing_local_directory_never_falls_back_to_hub(tmp_path, monkeypatch):
         with pytest.raises(FileNotFoundError, match="Dataset directory"):
             load_dataset(DatasetConfig(path="./missing"))
     download.assert_not_called()
+
+
+def test_sharded_dataset_loads_streams_and_replays_order(sharded_factory, prepared_factory):
+    root, train_arrays, val_arrays = sharded_factory(train_lengths=(6, 7, 8, 9, 10), val_lengths=(5, 6), dimension=7)
+    data = load_data_source(DatasetConfig(path=str(root)))
+    assert isinstance(data, ShardedDataset)
+    assert data.train_count == 5
+    assert data.val_count == 2
+    assert data.embedding_dim == 7
+    assert data.hub_revision is None
+    assert data.metadata["teacher_model"] == "MiAE-L"
+
+    # Epoch 0 streams frozen order_index order.
+    epoch0 = list(data.iter_split("train", batch_size=2, shuffle_seed=None))
+    assert [r.id for r in epoch0] == [f"train-{i}:A" for i in range(5)]
+    for rec in epoch0:
+        np.testing.assert_allclose(rec.embeddings, train_arrays[rec.id], rtol=0, atol=0)
+
+    val_rows = list(data.iter_split("validation", batch_size=2))
+    assert [r.id for r in val_rows] == ["validation-0:A", "validation-1:A"]
+    for rec in val_rows:
+        np.testing.assert_allclose(rec.embeddings, val_arrays[rec.id], rtol=0, atol=0)
+
+    # Shuffled iteration is deterministic for a given seed and covers every train record once.
+    shuf_a = [r.id for r in data.iter_split("train", batch_size=2, shuffle_seed=43)]
+    shuf_b = [r.id for r in data.iter_split("train", batch_size=2, shuffle_seed=43)]
+    assert shuf_a == shuf_b
+    assert sorted(shuf_a) == sorted(train_arrays.keys())
+
+    # Manifest-based datasets still auto-detect to PreparedDataset.
+    manifest, _, _ = prepared_factory()
+    legacy = load_data_source(DatasetConfig(path=str(manifest.parent)))
+    assert not isinstance(legacy, ShardedDataset)
+
+
+@pytest.mark.parametrize("corruption,match", [
+    ("overlap", "disjoint"),
+    ("order", "strictly increasing"),
+    ("length", "length"),
+    ("nan", "finite, nonzero"),
+    ("zero", "finite, nonzero"),
+])
+def test_sharded_dataset_rejects_corrupted_shards(sharded_factory, corruption, match):
+    root, _, _ = sharded_factory(train_lengths=(6, 7), val_lengths=(5,), dimension=7, train_shards=1)
+    train_shard = root / "train" / "part-00000.parquet"
+    val_shard = root / "validation" / "part-00000.parquet"
+    table = pq.read_table(train_shard)
+
+    if corruption == "overlap":
+        val_table = pq.read_table(val_shard)
+        val_table = val_table.set_column(
+            val_table.schema.get_field_index("sequence"),
+            "sequence",
+            pa.array([table["sequence"][0].as_py()], type=pa.large_string()),
+        )
+        val_table = val_table.set_column(
+            val_table.schema.get_field_index("length"),
+            "length",
+            pa.array([len(table["sequence"][0].as_py())], type=pa.int32()),
+        )
+        pq.write_table(val_table, val_shard)
+    elif corruption == "order":
+        table = table.set_column(
+            table.schema.get_field_index("order_index"),
+            "order_index",
+            pa.array([5, 5], type=pa.int64()),
+        )
+        pq.write_table(table, train_shard)
+    elif corruption == "length":
+        table = table.set_column(
+            table.schema.get_field_index("length"),
+            "length",
+            pa.array([99, 7], type=pa.int32()),
+        )
+        pq.write_table(table, train_shard)
+    elif corruption in ("nan", "zero"):
+        emb_col = table["embeddings"].to_pylist()
+        if corruption == "nan":
+            emb_col[0][0][0] = float("nan")
+        else:
+            emb_col[0][0] = [0.0] * 7
+        emb_type = pa.list_(pa.list_(pa.float32(), 7))
+        table = table.set_column(
+            table.schema.get_field_index("embeddings"),
+            "embeddings",
+            pa.array(emb_col, type=emb_type),
+        )
+        pq.write_table(table, train_shard)
+
+    if corruption in ("overlap", "order", "length"):
+        with pytest.raises(ValueError, match=match):
+            load_data_source(DatasetConfig(path=str(root)))
+    else:
+        data = load_data_source(DatasetConfig(path=str(root)))
+        with pytest.raises(ValueError, match=match):
+            list(data.iter_split("train", batch_size=2))
+
+
+def test_sharded_dataset_streams_from_hub_without_snapshot_download(sharded_factory):
+    from fnmatch import fnmatch
+    from types import SimpleNamespace
+
+    root, _, _ = sharded_factory(train_lengths=(6, 7), val_lengths=(5,), dimension=7, train_shards=1)
+    commit = "b" * 40
+    prefix = f"datasets/org/sharded-data@{commit}"
+    repo_files = [
+        f"{prefix}/train/part-00000.parquet",
+        f"{prefix}/validation/part-00000.parquet",
+        f"{prefix}/dataset.json",
+    ]
+    info = SimpleNamespace(sha=commit)
+
+    class FakeHfFileSystem:
+        def glob(self, pattern):
+            return [p for p in repo_files if fnmatch(p, pattern)]
+
+        def exists(self, path):
+            return path in repo_files
+
+        def open(self, path, mode="rb"):
+            rel = path.split(f"@{commit}/", 1)[1]
+            return open(root / rel, mode)
+
+    fake_api = SimpleNamespace(dataset_info=lambda repo_id, revision=None: info)
+    with patch("huggingface_hub.HfApi", return_value=fake_api), \
+            patch("huggingface_hub.HfFileSystem", return_value=FakeHfFileSystem()), \
+            patch("huggingface_hub.snapshot_download") as download:
+        data = load_data_source(DatasetConfig(path="org/sharded-data", revision="main"))
+        rows = list(data.iter_split("train", batch_size=2))
+    download.assert_not_called()
+    assert isinstance(data, ShardedDataset)
+    assert data.hub_revision == commit
+    assert len(rows) == 2

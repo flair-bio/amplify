@@ -27,7 +27,7 @@ def test_cli_dispatches_validated_config_to_latent_runner(monkeypatch):
 def test_missing_gpu_fails_before_loading_data_or_creating_outputs(tmp_path, monkeypatch):
     monkeypatch.setattr(latent_alignment.torch.cuda, "is_available", lambda: False)
     load = Mock()
-    monkeypatch.setattr(latent_alignment, "load_dataset", load)
+    monkeypatch.setattr(latent_alignment, "load_data_source", load)
     output = tmp_path / "output"
     config = PostTrainingConfig(
         student={"checkpoint": "/unused/student"},

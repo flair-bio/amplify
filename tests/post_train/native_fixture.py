@@ -1,6 +1,7 @@
 """Subprocess fixture: exercise real native code without global HF/op registries."""
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -182,7 +183,7 @@ def train():
     run_record = latent_alignment.run(config)
     assert run_record["status"] == "completed"
     expected_source = "amplify.py" if sys.argv[3] == "single" else "modeling_amplify.py"
-    steps_per_epoch = 64 // config.training.batch_size
+    steps_per_epoch = math.ceil(64 / config.training.batch_size)
     steps = config.training.max_steps or config.training.epochs * steps_per_epoch
     epochs = -(-steps // steps_per_epoch)
     assert run_record["results"]["training"]["steps"] == steps
@@ -190,7 +191,7 @@ def train():
     assert run_record["checkpoint"]["selection"] == (
         f"final_after_{steps}_steps" if config.training.max_steps else f"final_after_{epochs}_epochs"
     )
-    assert run_record["results"]["training"]["dropped_proteins_per_epoch"] == 64 % config.training.batch_size
+    assert run_record["results"]["training"]["dropped_proteins_per_epoch"] == 0
     assert run_record["results"]["training"]["proteins"] == 64
     assert run_record["provenance"]["dataset_metadata"]["preparation_note"] == "producer provenance is preserved"
     resolved = run_record["config"]
@@ -221,7 +222,7 @@ def train():
     assert (output / "amplify" / expected_source).is_file()
     assert not (output / "amplify/unrelated.py").exists()
     if sys.argv[3] == "single":
-        assert [call.kwargs["step"] for call in tracker.log.call_args_list] == [0, 1, 2]
+        assert [call.kwargs["step"] for call in tracker.log.call_args_list] == list(range(steps + 1))
         assert tracker.log.call_args_list[-1].args[0]["train/total"] == (
             run_record["results"]["training"]["metrics"]["total"]
         )
