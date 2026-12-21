@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import torch
 
 from modules.post_train.src.config import MLMConfig
-from modules.post_train.src.dataset.sharded import Record
+from modules.post_train.src.dataset.dataset import Record
 from modules.post_train.src.model.tokenization import Vocabulary
 
 Batch = dict[str, torch.Tensor]

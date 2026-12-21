@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from modules.core.utils.config_loader import load_and_parse
 from modules.post_train.src.config import DatasetConfig, MLMConfig, PostTrainingConfig
 from modules.post_train.src.dataset.collator import collate_records
-from modules.post_train.src.dataset.sharded import ShardedDataset, load_dataset
+from modules.post_train.src.dataset.dataset import ShardedDataset, load_dataset
 
 
 @pytest.mark.parametrize("changes", [
@@ -35,9 +35,9 @@ def test_invalid_mlm_replacement_probabilities():
         })
 
 
-def test_rejects_manifest_outside_dataset():
+def test_rejects_metadata_file_outside_dataset():
     with pytest.raises(ValidationError):
-        DatasetConfig(path="org/data", manifest_file="../data.json")
+        DatasetConfig(path="org/data", metadata_file="../data.json")
 
 
 @pytest.mark.parametrize("bad_steps", [[0], [-1], [5, 5], [10, 5]])

@@ -40,15 +40,15 @@ CPU. Explicit overrides are available: `training.device=cuda:0`, or
 
 ### Use a pre-downloaded Hugging Face dataset
 
-Download the dataset before launching training, keeping `dataset.json` and its
-relative embedding paths together. Point `dataset.path` at the downloaded
-directory, not the manifest file:
+Download the dataset before launching training, keeping `train/`, `validation/`,
+and optional `dataset.json` together. Point `dataset.path` at the downloaded
+directory:
 
 ```bash
 dataset.path=/absolute/path/to/miae-l-embeddings
 ```
 
-Training finds `dataset.json` inside that directory without contacting the Hub.
+Training reads the Parquet shards from that directory without contacting the Hub.
 Use an absolute path, `./...` or `~/...` to make local intent explicit; a missing
 local path fails rather than falling back to a Hub download. Leave
 `dataset.revision` unset for local data. For reproducibility, pin and record the
@@ -71,8 +71,9 @@ when the requested revision is a branch or omitted.
 
 Cache placement uses standard Hugging Face settings such as `HF_HOME` and
 `HF_HUB_CACHE`; there is no dataset-specific cache setting. Authenticate separately
-for private datasets. Inputs are read-only. For either source, the manifest
-defaults to `dataset.json`; override `dataset.manifest_file` for a nested manifest.
+for private datasets. Inputs are read-only. For either source, optional provenance
+metadata defaults to `dataset.json`; override `dataset.metadata_file` if stored at
+a nested relative path.
 
 ## What training does
 

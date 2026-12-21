@@ -14,7 +14,7 @@ class DatasetConfig(BaseModel):
 
     path: str = Field(..., min_length=1)
     revision: str | None = Field(None, min_length=1)
-    manifest_file: str = "dataset.json"
+    metadata_file: str = "dataset.json"
 
     @model_validator(mode="after")
     def validate_source(self) -> DatasetConfig:
@@ -22,10 +22,10 @@ class DatasetConfig(BaseModel):
             raise ValueError(
                 "dataset.path must be a local directory or Hub dataset ID."
             )
-        path = Path(self.manifest_file)
+        path = Path(self.metadata_file)
         if path.is_absolute() or ".." in path.parts or path.suffix != ".json":
             raise ValueError(
-                "manifest_file must be a relative JSON path within the dataset."
+                "metadata_file must be a relative JSON path within the dataset."
             )
         return self
 

@@ -11,7 +11,7 @@ from tqdm.auto import tqdm
 
 from modules.post_train.src.config import MLMConfig, TrainingConfig
 from modules.post_train.src.dataset.collator import Batch, collate_records
-from modules.post_train.src.dataset.sharded import Record, ShardedDataset
+from modules.post_train.src.dataset.dataset import Record, ShardedDataset
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.model.tokenization import Vocabulary
 from modules.post_train.src.trainers.losses import (

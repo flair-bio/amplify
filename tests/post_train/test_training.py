@@ -227,7 +227,7 @@ def test_lora_starts_from_student_trains_only_adapters_and_merges():
 @pytest.mark.parametrize("mask_probability", [0.15, 1.0])
 def test_validation_is_fixed_and_preserves_rng_and_mode(sharded_factory, vocabulary, mask_probability):
     from modules.post_train.src.config import DatasetConfig
-    from modules.post_train.src.dataset.sharded import load_dataset
+    from modules.post_train.src.dataset.dataset import load_dataset
 
     root, _, _ = sharded_factory(train_lengths=(64,), val_lengths=(65, 66), dimension=7, train_shards=1)
     data = load_dataset(DatasetConfig(path=str(root)))
@@ -258,7 +258,7 @@ def test_validation_is_fixed_and_preserves_rng_and_mode(sharded_factory, vocabul
 def test_validation_latent_matches_direct_pools(sharded_factory, vocabulary, pool_proteins, microbatch_size):
     from modules.post_train.src.config import DatasetConfig
     from modules.post_train.src.dataset.collator import collate_records
-    from modules.post_train.src.dataset.sharded import load_dataset
+    from modules.post_train.src.dataset.dataset import load_dataset
 
     root, _, _ = sharded_factory(train_lengths=(64,), val_lengths=(5, 9), dimension=7, train_shards=1)
     data = load_dataset(DatasetConfig(path=str(root)))
@@ -335,7 +335,7 @@ def test_cached_backward_handles_partial_final_batch_and_pool():
 
 def test_validate_streams_sharded_dataset(sharded_factory, vocabulary):
     from modules.post_train.src.config import DatasetConfig
-    from modules.post_train.src.dataset.sharded import load_dataset
+    from modules.post_train.src.dataset.dataset import load_dataset
 
     root, _, _ = sharded_factory(train_lengths=(6, 7), val_lengths=(5, 6, 7), dimension=7, train_shards=1)
     data = load_dataset(DatasetConfig(path=str(root)))

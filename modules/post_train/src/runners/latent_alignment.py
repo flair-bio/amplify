@@ -16,7 +16,7 @@ from tqdm.auto import tqdm
 
 from modules.post_train.src.config import PostTrainingConfig
 from modules.post_train.src.dataset.collator import collate_records
-from modules.post_train.src.dataset.sharded import ShardedDataset, load_dataset
+from modules.post_train.src.dataset.dataset import ShardedDataset, load_dataset
 from modules.post_train.src.model.alignment import (
     AlignmentModel,
     export_student,
@@ -227,9 +227,7 @@ def _run(
                 stream = dataset.iter_split(
                     "train",
                     batch_size=options.microbatch_size,
-                    shuffle_seed=None
-                    if epoch == 0
-                    else (config.seed + epoch) % 2**32,
+                    shuffle_seed=None if epoch == 0 else (config.seed + epoch) % 2**32,
                 )
                 streams.callback(stream.close)
             expected_batch = min(
@@ -323,7 +321,9 @@ def _run(
             progress.update(row["step"] - progress.n)
             del batches
             if scheduled_checkpoint or (epoch_end and not last_step):
-                label = f"step {step + 1}" if scheduled_checkpoint else f"epoch {epoch + 1}"
+                label = (
+                    f"step {step + 1}" if scheduled_checkpoint else f"epoch {epoch + 1}"
+                )
                 export_dir = (
                     output / f"step_{step + 1}"
                     if scheduled_checkpoint

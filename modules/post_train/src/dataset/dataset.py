@@ -91,10 +91,7 @@ def _extract_embeddings(
     if sub.null_count or sub.values.null_count:
         raise ValueError(f"{record_id}: embeddings contain null values.")
     values = (
-        sub.flatten()
-        .to_numpy(zero_copy_only=False)
-        .reshape(length, dimension)
-        .copy()
+        sub.flatten().to_numpy(zero_copy_only=False).reshape(length, dimension).copy()
     )
     if (
         values.dtype != np.float32
@@ -113,7 +110,7 @@ class ShardedDataset:
         self,
         root: Path,
         *,
-        manifest_file: str = "dataset.json",
+        metadata_file: str = "dataset.json",
         hub_revision: str | None = None,
     ) -> None:
         self.root = root.expanduser().absolute()
@@ -127,9 +124,9 @@ class ShardedDataset:
                 "Expected nonempty train/part-*.parquet and validation/part-*.parquet shards."
             )
         self.metadata: dict[str, Any] = {"embedding_format": "sharded_parquet"}
-        manifest_path = self.root / manifest_file
-        if manifest_path.is_file():
-            payload = json.loads(manifest_path.read_text())
+        metadata_path = self.root / metadata_file
+        if metadata_path.is_file():
+            payload = json.loads(metadata_path.read_text())
             if isinstance(payload, dict):
                 self.metadata = payload.get("metadata", payload)
 
@@ -310,5 +307,5 @@ def load_dataset(config: DatasetConfig) -> ShardedDataset:
         )
         revision = root.name
     return ShardedDataset(
-        root, manifest_file=config.manifest_file, hub_revision=revision
+        root, metadata_file=config.metadata_file, hub_revision=revision
     )
