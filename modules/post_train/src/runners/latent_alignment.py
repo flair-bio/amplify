@@ -6,6 +6,8 @@ import json
 import logging
 import math
 import time
+from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +17,10 @@ from tqdm.auto import tqdm
 from modules.post_train.src.config import PostTrainingConfig
 from modules.post_train.src.dataset.collator import collate_records
 from modules.post_train.src.dataset.manifest import (
-    load_dataset,
+    PreparedDataset,
     load_embeddings,
 )
+from modules.post_train.src.dataset.sharded import ShardedDataset, load_data_source
 from modules.post_train.src.model.alignment import (
     AlignmentModel,
     export_student,
@@ -53,46 +56,97 @@ def resolve_device(requested: str) -> torch.device:
 
 
 def run(config: PostTrainingConfig) -> dict[str, Any]:
-    options = config.training
-    alignment = config.alignment
     output = config.output_dir.expanduser().resolve()
     if output.exists():
         raise FileExistsError(f"Choose a fresh output directory: {output}")
-    device = resolve_device(options.device)
+    device = resolve_device(config.training.device)
     if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError(
+                "No CUDA GPU is available. Run on a GPU allocation or explicitly "
+                "set training.device=cpu for bounded checks."
+            )
         torch.cuda.set_device(device)
         if not torch.cuda.is_bf16_supported(including_emulation=False):
             raise ValueError("CUDA training requires native BF16 support.")
     logger.info("Using device: %s", device)
     logger.info("Loading dataset: %s", config.dataset.path)
-    prepared = load_dataset(config.dataset)
-    train, validation = prepared.train, prepared.validation
-    # Full checks run once here; batches then read only the feature columns.
-    for row in tqdm(
-        train + validation,
-        desc="Checking embedding files",
-        unit="protein",
-        dynamic_ncols=True,
-    ):
-        load_embeddings(row)
+    source = load_data_source(config.dataset)
+    run_path = output / "run.json"
+    try:
+        return _run(config, source, device, output, run_path)
+    except BaseException as error:
+        try:
+            if run_path.is_file():
+                run_record = json.loads(run_path.read_text())
+                if run_record.get("status") == "running":
+                    run_record["status"] = "failed"
+                    run_record["failure"] = {
+                        "type": type(error).__name__,
+                        "message": str(error)[:1000],
+                    }
+                    run_path.write_text(
+                        json.dumps(run_record, indent=2, allow_nan=False) + "\n"
+                    )
+        except Exception:
+            logger.exception("Could not update failed run status.")
+        raise
+
+
+def _run(
+    config: PostTrainingConfig,
+    source: PreparedDataset | ShardedDataset,
+    device: torch.device,
+    output: Path,
+    run_path: Path,
+) -> dict[str, Any]:
+    options = config.training
+    alignment = config.alignment
+    sharded = isinstance(source, ShardedDataset)
+    if isinstance(source, ShardedDataset):
+        train_count = source.train_count
+        val_count = source.val_count
+        train_residues = source.train_residues
+        teacher_dim = source.embedding_dim
+        required_positions = source.max_length + 2
+        residues = source.residues
+        dataset_root = source.root
+        hub_revision = source.hub_revision
+        dataset_metadata = source.metadata
+        manifest_path: Path | None = None
+    else:
+        train, validation = source.train, source.validation
+        # Full checks run once here; batches then read only the feature columns.
+        for row in tqdm(
+            train + validation,
+            desc="Checking embedding files",
+            unit="protein",
+            dynamic_ncols=True,
+        ):
+            load_embeddings(row)
+        train_count = len(train)
+        val_count = len(validation)
+        train_residues = sum(len(row.sequence) for row in train)
+        teacher_dim = source.embedding_spec.dimension
+        required_positions = max(len(row.sequence) for row in train + validation) + 2
+        residues = {aa for row in train + validation for aa in row.sequence}
+        dataset_root = source.manifest.parent
+        hub_revision = source.hub_revision
+        dataset_metadata = source.metadata
+        manifest_path = source.manifest
     logger.info(
         "Dataset ready: %d training proteins, %d validation proteins, %d embedding features",
-        len(train),
-        len(validation),
-        prepared.embedding_spec.dimension,
+        train_count,
+        val_count,
+        teacher_dim,
     )
-    steps_per_epoch, dropped = divmod(len(train), options.batch_size)
-    if not steps_per_epoch:
-        raise ValueError("training.batch_size exceeds the number of training proteins.")
-    if dropped:
-        logger.warning(
-            "Dropping %d of %d training proteins per epoch (reshuffled each epoch) "
-            "to keep full batches.",
-            dropped,
-            len(train),
-        )
+    steps_per_epoch = math.ceil(train_count / options.batch_size)
+    dropped = 0
     checkpoint = config.student.checkpoint.expanduser().resolve(strict=True)
-    for input_root in (checkpoint, prepared.manifest.parent):
+    input_roots = [checkpoint]
+    if dataset_root is not None:
+        input_roots.append(dataset_root)
+    for input_root in input_roots:
         if (
             output == input_root
             or output in input_root.parents
@@ -103,15 +157,12 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             )
     seed_everything(config.seed)
     logger.info("Loading student checkpoint: %s", checkpoint)
-    vocabulary = load_vocabulary(
-        checkpoint,
-        residues={aa for row in train + validation for aa in row.sequence},
-    )
+    vocabulary = load_vocabulary(checkpoint, residues=residues)
     student = load_student(
         checkpoint,
         device,
         trust_remote_code=config.student.trust_remote_code,
-        required_positions=max(len(row.sequence) for row in train + validation) + 2,
+        required_positions=required_positions,
         vocabulary=vocabulary,
     )
     if config.lora.enabled:
@@ -125,7 +176,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     model = AlignmentModel(
         student,
         alignment,
-        teacher_dim=prepared.embedding_spec.dimension,
+        teacher_dim=teacher_dim,
     ).to(device)
     optimizer = make_optimizer(model, options)
     seed_everything(config.seed)
@@ -134,23 +185,23 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     resolved["training"]["device"] = str(device)
     resolved["output_dir"] = str(output)
     resolved["student"]["checkpoint"] = str(checkpoint)
-    if prepared.hub_revision is None:
+    if hub_revision is None:
         resolved["dataset"]["path"] = str(
             Path(config.dataset.path).expanduser().absolute()
         )
-    provenance = {
-        "manifest": str(prepared.manifest),
-        "hub_revision": prepared.hub_revision,
-        "dataset_metadata": prepared.metadata,
+    provenance: dict[str, Any] = {
+        "hub_revision": hub_revision,
+        "dataset_metadata": dataset_metadata,
         "student_checkpoint": str(checkpoint),
     }
+    if manifest_path is not None:
+        provenance["manifest"] = str(manifest_path)
     run_record: dict[str, Any] = {
         "status": "running",
         "config": resolved,
         "provenance": provenance,
         "checkpoints": [],
     }
-    run_path = output / "run.json"
     run_path.write_text(json.dumps(run_record, indent=2, allow_nan=False) + "\n")
     shuffler = torch.Generator().manual_seed(config.seed)
     # max_steps overrides epochs; its last epoch may be partial.
@@ -168,9 +219,10 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     )
 
     def validate_model() -> dict[str, Any]:
+        val_records = source if isinstance(source, ShardedDataset) else source.validation
         return validate(
             model,
-            validation,
+            val_records,
             config.seed,
             device,
             vocabulary=vocabulary,
@@ -185,6 +237,7 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
     started = time.perf_counter()
     model.train()
     with (
+        ExitStack() as streams,
         wandb_run(config, output, resolved, device),
         tqdm(
             total=steps,
@@ -202,20 +255,46 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
         }
         progress.set_description_str("Post-training")
         progress.set_postfix(latest_validation, refresh=False)
+        stream = None
+        order: list[int] = []
         for step in range(steps):
             begin = time.perf_counter()
             epoch, epoch_step = divmod(step, steps_per_epoch)
             if not epoch_step:
-                order = torch.randperm(len(train), generator=shuffler).tolist()
-            indices = order[
-                epoch_step * options.batch_size : (epoch_step + 1) * options.batch_size
-            ]
+                if isinstance(source, ShardedDataset):
+                    if stream is not None:
+                        stream.close()
+                    # Epoch 0 replays the frozen order_index order; later epochs reshuffle.
+                    stream = source.iter_split(
+                        "train",
+                        batch_size=options.microbatch_size,
+                        shuffle_seed=None
+                        if epoch == 0
+                        else (config.seed + epoch) % 2**32,
+                    )
+                    streams.callback(stream.close)
+                else:
+                    order = torch.randperm(train_count, generator=shuffler).tolist()
+            expected_batch = min(
+                options.batch_size, train_count - epoch_step * options.batch_size
+            )
+            if sharded:
+                assert stream is not None
+                rows = list(islice(stream, expected_batch))
+                if len(rows) != expected_batch:
+                    raise ValueError(
+                        "Training stream ended before the expected epoch size."
+                    )
+            else:
+                assert isinstance(source, PreparedDataset)
+                indices = order[
+                    epoch_step * options.batch_size : epoch_step * options.batch_size
+                    + expected_batch
+                ]
+                rows = [source.train[index] for index in indices]
             batches = [
                 collate_records(
-                    [
-                        train[index]
-                        for index in indices[micro : micro + options.microbatch_size]
-                    ],
+                    rows[micro : micro + options.microbatch_size],
                     torch.Generator().manual_seed(
                         config.seed + step * 1000003 + micro // options.microbatch_size
                     ),
@@ -223,8 +302,9 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
                     vocabulary=vocabulary,
                     mlm=config.mlm,
                 )
-                for micro in range(0, options.batch_size, options.microbatch_size)
+                for micro in range(0, len(rows), options.microbatch_size)
             ]
+            del rows
             optimizer.zero_grad(set_to_none=True)
             metrics: dict[str, Any] = dict(
                 cached_backward(
@@ -245,10 +325,14 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             inverse_temperature = max(
-                math.exp(float(model.logit_scale)), alignment.min_inverse_temperature
+                math.exp(float(model.logit_scale.detach())),
+                alignment.min_inverse_temperature,
             )
             epoch_end = epoch_step + 1 == steps_per_epoch
             last_step = step + 1 == steps
+            scheduled_checkpoint = (
+                step + 1 in options.checkpoint_steps and not last_step
+            )
             row = {
                 "step": step + 1,
                 "epoch": epoch + 1,
@@ -260,8 +344,13 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
                 "temperature": 1 / inverse_temperature,
             }
             if model.logit_bias is not None:
-                row["logit_bias"] = float(model.logit_bias)
-            if (step + 1) % options.validation_interval == 0 or epoch_end or last_step:
+                row["logit_bias"] = float(model.logit_bias.detach())
+            if (
+                (step + 1) % options.validation_interval == 0
+                or epoch_end
+                or last_step
+                or scheduled_checkpoint
+            ):
                 progress.set_description_str(f"Validating (step {step + 1})")
                 row["validation"] = validate_model()
             final_training_metrics = {
@@ -284,9 +373,15 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             progress.set_postfix(postfix, refresh=False)
             progress.update(row["step"] - progress.n)
             del batches
-            if epoch_end and not last_step:
-                progress.set_description_str(f"Exporting (epoch {epoch + 1})")
-                saved = export_student(model, checkpoint, output / f"epoch_{epoch + 1}")
+            if scheduled_checkpoint or (epoch_end and not last_step):
+                label = f"step {step + 1}" if scheduled_checkpoint else f"epoch {epoch + 1}"
+                export_dir = (
+                    output / f"step_{step + 1}"
+                    if scheduled_checkpoint
+                    else output / f"epoch_{epoch + 1}"
+                )
+                progress.set_description_str(f"Exporting ({label})")
+                saved = export_student(model, checkpoint, export_dir)
                 model.train()
                 run_record["checkpoints"].append(
                     {
@@ -321,9 +416,9 @@ def run(config: PostTrainingConfig) -> dict[str, Any]:
             "training": {
                 "steps": steps,
                 "epochs": epochs,
-                "proteins": len(train),
+                "proteins": train_count,
                 "dropped_proteins_per_epoch": dropped,
-                "residues": sum(len(row.sequence) for row in train),
+                "residues": train_residues,
                 "metrics": final_training_metrics,
             },
             "validation": final_validation_metrics,
