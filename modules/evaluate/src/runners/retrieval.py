@@ -47,6 +47,10 @@ from modules.evaluate.src.model.embeddings import (
     residue_attention_mask,
 )
 from modules.evaluate.src.model.factory import build_backbone, load_tokenizer
+from modules.evaluate.src.model.legacy_amplify import (
+    load_legacy_amplify,
+    load_legacy_tokenizer,
+)
 from modules.evaluate.src.tasks.retrieval import (
     ec_predictions,
     go_predictions,
@@ -194,7 +198,7 @@ def _evaluate_go_split(
     gallery_vectors: torch.Tensor,
     gallery_ids: list[str],
     gallery_labels: list[list[str]],
-    split_embeddings: Callable[[str], tuple[torch.Tensor, Any]],
+    query_vectors: torch.Tensor | None,
     *,
     split: str,
     device: torch.device,
@@ -221,7 +225,8 @@ def _evaluate_go_split(
             gallery_labels[index] for index in held_out.tolist()
         ]
     else:
-        query_vectors, _ = split_embeddings(split)
+        if query_vectors is None:
+            raise ValueError(f"Missing GO query embeddings for {split}")
         unique_query_vectors: list[torch.Tensor] = []
         query_rows_list: list[int] = []
         next_row = len(gallery_vectors)
@@ -322,14 +327,23 @@ def run_retrieval_evaluation(
         )
 
     model_id = workspace.model_repo_id or workspace.model_name
-    tokenizer = load_tokenizer(model_id)
-    model = build_backbone(model_id, **workspace.model_kwargs).to(accelerator.device)
+    model = load_legacy_amplify(model_id)
+    if model is None:
+        tokenizer = load_tokenizer(model_id)
+        model = build_backbone(model_id, **workspace.model_kwargs)
+    elif workspace.model_kwargs:
+        raise ValueError("Legacy AMPLIFY retrieval does not accept model_kwargs")
+    else:
+        tokenizer = load_legacy_tokenizer(model_id)
+    model = model.to(accelerator.device)
     model_fingerprint = weights_fingerprint(model)
     prepare = config.steps.prepare
     max_length = prepare.max_length
     max_positions = getattr(model.config, "max_position_embeddings", None)
     if max_positions is not None:
         # Tokenizer max_length includes its special tokens.
+        if getattr(model.config, "position_embedding_type", None) == "absolute":
+            max_positions -= getattr(model.config, "pad_token_id", 0) + 1
         max_length = min(max_length, max_positions)
     cache = EmbeddingCache(
         workspace.embeddings_path,
@@ -342,6 +356,9 @@ def run_retrieval_evaluation(
     )
 
     def split_embeddings(split: str) -> tuple[torch.Tensor, Any]:
+        if model is None:
+            raise RuntimeError("Backbone has already been released")
+        backbone = model
         frame = dataset[split]
         ids = list(frame["id"])
         sequences = list(frame["sequence"])
@@ -367,7 +384,7 @@ def run_retrieval_evaluation(
             ids=ids,
             cache_policy=prepare.embedding_cache.cache_policy,
             extract=lambda: _extract_embeddings(
-                model,
+                backbone,
                 tokenizer,
                 sequences,
                 accelerator,
@@ -380,6 +397,12 @@ def run_retrieval_evaluation(
     gallery_vectors, gallery = split_embeddings("gallery")
     gallery_ids = list(gallery["id"])
     gallery_labels = [list(value) for value in gallery["labels"]]
+    query_vectors = None
+    if protocol == "go" and selected_split != "validation":
+        query_vectors, _ = split_embeddings(selected_split)
+    model = None
+    if accelerator.device.type == "cuda":
+        torch.cuda.empty_cache()
 
     if protocol == "ec":
         all_scores, predictions = _evaluate_ec_split(
@@ -400,7 +423,7 @@ def run_retrieval_evaluation(
             gallery_vectors,
             gallery_ids,
             gallery_labels,
-            split_embeddings,
+            query_vectors,
             split=selected_split,
             device=accelerator.device,
             k=k,

@@ -21,6 +21,7 @@ from datasets import Dataset, DatasetDict
 from modules.evaluate.src.dataset.loading import load_raw_evaluation_dataset
 from modules.evaluate.src.dataset.retrieval import load_protocol, resolve_protocol_dir
 from modules.evaluate.src.metrics.retrieval_metrics import ec_accuracy, score_fmax
+from modules.evaluate.src.model.legacy_amplify import LegacyAmplify, load_legacy_amplify
 from modules.evaluate.src.runners import retrieval
 from modules.evaluate.src.runners.pipeline import run_evaluation
 from modules.evaluate.src.runners.retrieval import _extract_embeddings
@@ -315,6 +316,36 @@ def test_retrieval_embedding_extraction_truncates_deterministically(protein_toke
     assert embeddings.shape == (2, 1)
     assert torch.isfinite(embeddings).all()
     assert embeddings[0].item() == protein_tokenizer.convert_tokens_to_ids("A")
+
+
+def test_legacy_amplify_checkpoint_and_padded_embeddings(tmp_path):
+    from safetensors.torch import save_model
+
+    config = {
+        "model_type": "AMPLIFY",
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "intermediate_size": 12,
+        "num_hidden_layers": 1,
+        "norm_eps": 1e-5,
+        "vocab_size": 16,
+        "pad_token_id": 0,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.manual_seed(1)
+    original = LegacyAmplify(SimpleNamespace(**config))
+    save_model(original, str(tmp_path / "model.safetensors"))
+    loaded = load_legacy_amplify(str(tmp_path))
+    assert loaded is not None
+    inputs = torch.tensor([[1, 2, 3], [4, 5, 0]])
+    mask = inputs.ne(0)
+    actual = loaded(inputs, mask).last_hidden_state
+    torch.testing.assert_close(actual, original(inputs, mask).last_hidden_state)
+    torch.testing.assert_close(
+        actual[1, :2], loaded(inputs[1:2, :2], mask[1:2, :2]).last_hidden_state[0]
+    )
+    (tmp_path / "config.json").write_text('{"model_type": "esm"}')
+    assert load_legacy_amplify(str(tmp_path)) is None
 
 
 def test_local_retrieval_suite_root_loading(tmp_path):
