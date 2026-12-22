@@ -14,7 +14,7 @@ class DatasetConfig(BaseModel):
 
     path: str = Field(..., min_length=1)
     revision: str | None = Field(None, min_length=1)
-    manifest_file: str = "dataset.json"
+    metadata_file: str = "dataset.json"
 
     @model_validator(mode="after")
     def validate_source(self) -> DatasetConfig:
@@ -22,10 +22,10 @@ class DatasetConfig(BaseModel):
             raise ValueError(
                 "dataset.path must be a local directory or Hub dataset ID."
             )
-        path = Path(self.manifest_file)
+        path = Path(self.metadata_file)
         if path.is_absolute() or ".." in path.parts or path.suffix != ".json":
             raise ValueError(
-                "manifest_file must be a relative JSON path within the dataset."
+                "metadata_file must be a relative JSON path within the dataset."
             )
         return self
 
@@ -53,7 +53,7 @@ class AlignmentConfig(BaseModel):
 
     loss: Literal["infonce", "siglip"] = "infonce"
     projection_dim: int = Field(512, gt=0)
-    pool_proteins: int = Field(256, gt=0)
+    pool_proteins: int = Field(512, gt=0)
     loss_weight: float = Field(0.5, ge=0, allow_inf_nan=False)
     initial_temperature: float = Field(0.07, gt=0, allow_inf_nan=False)
     min_inverse_temperature: float = Field(0.01, gt=0, allow_inf_nan=False)
@@ -78,7 +78,7 @@ class MLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     loss_weight: float = Field(1.0, ge=0, allow_inf_nan=False)
-    mask_probability: float = Field(0.15, gt=0, le=1, allow_inf_nan=False)
+    mask_probability: float = Field(0.10, gt=0, le=1, allow_inf_nan=False)
     mask_replace_probability: float = Field(0.8, ge=0, le=1, allow_inf_nan=False)
     random_replace_probability: float = Field(0.1, ge=0, le=1, allow_inf_nan=False)
 
@@ -100,9 +100,10 @@ class TrainingConfig(BaseModel):
     device: str = "auto"
     epochs: int = Field(1, gt=0)
     max_steps: int | None = Field(None, gt=0)
-    batch_size: int = Field(256, gt=0)
+    checkpoint_steps: list[int] = Field(default_factory=list)
+    batch_size: int = Field(1024, gt=0)
     microbatch_size: int = Field(32, gt=0)
-    encoder_lr: float = Field(3e-6, gt=0, allow_inf_nan=False)
+    encoder_lr: float = Field(5e-5, gt=0, allow_inf_nan=False)
     head_lr: float = Field(1e-3, gt=0, allow_inf_nan=False)
     betas: tuple[AdamBeta, AdamBeta] = (0.9, 0.95)
     weight_decay: float = Field(0.01, ge=0, allow_inf_nan=False)
@@ -114,6 +115,12 @@ class TrainingConfig(BaseModel):
     def validate_device(self) -> TrainingConfig:
         if not re.fullmatch(r"auto|cpu|cuda(?::[0-9]+)?", self.device):
             raise ValueError("Use auto, one CUDA device, or CPU for bounded checks.")
+        if any(
+            step < 1 for step in self.checkpoint_steps
+        ) or self.checkpoint_steps != sorted(set(self.checkpoint_steps)):
+            raise ValueError(
+                "checkpoint_steps must be unique, positive and increasing."
+            )
         return self
 
 

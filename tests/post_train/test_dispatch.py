@@ -49,27 +49,25 @@ def test_unindexed_cuda_device_resolves_to_first_gpu(requested, monkeypatch):
 
 
 def test_bad_embedding_file_fails_before_loading_student_or_creating_outputs(
-    prepared_factory, tmp_path, monkeypatch
+    sharded_factory, tmp_path, monkeypatch
 ):
     import pyarrow.parquet as pq
 
-    from modules.post_train.src.dataset.manifest import load_manifest
-
-    manifest, _, _ = prepared_factory()
-    row = load_manifest(manifest).validation[0]
-    table = pq.read_table(row.embedding_file)
-    pq.write_table(table.replace_schema_metadata({}), row.embedding_file)
+    root, _, _ = sharded_factory(train_lengths=(6,), val_lengths=(5,), dimension=7, train_shards=1)
+    shard = root / "validation" / "part-00000.parquet"
+    table = pq.read_table(shard).drop_columns(["embeddings"])
+    pq.write_table(table, shard)
     load = Mock()
     monkeypatch.setattr(latent_alignment, "load_student", load)
     output = tmp_path / "output"
     config = PostTrainingConfig(
         student={"checkpoint": "/unused/student"},
-        dataset={"path": str(manifest.parent)},
+        dataset={"path": str(root)},
         output_dir=output,
         alignment={"pool_proteins": 1},
         training={"device": "cpu", "batch_size": 1, "microbatch_size": 1},
     )
-    with pytest.raises(ValueError, match="embedding metadata"):
+    with pytest.raises(ValueError, match="missing required Parquet columns"):
         latent_alignment.run(config)
     load.assert_not_called()
     assert not output.exists()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from itertools import islice
 from typing import Any
 
 import torch
@@ -9,7 +11,7 @@ from tqdm.auto import tqdm
 
 from modules.post_train.src.config import MLMConfig, TrainingConfig
 from modules.post_train.src.dataset.collator import Batch, collate_records
-from modules.post_train.src.dataset.manifest import Record
+from modules.post_train.src.dataset.dataset import Record, ShardedDataset
 from modules.post_train.src.model.alignment import AlignmentModel, forward
 from modules.post_train.src.model.tokenization import Vocabulary
 from modules.post_train.src.trainers.losses import (
@@ -64,13 +66,8 @@ def cached_backward(
     RNG order matches a dense pass running every clean (alignment) forward, then
     every masked (MLM) forward. The masked forward is skipped when mlm_weight is 0.
     """
-    if (
-        pool_microbatches < 1
-        or anchor_chunk_size < 1
-        or not batches
-        or len(batches) % pool_microbatches
-    ):
-        raise ValueError("Require complete contrastive pools and positive chunk sizes.")
+    if pool_microbatches < 1 or anchor_chunk_size < 1 or not batches:
+        raise ValueError("Require batches and positive contrastive chunk sizes.")
     device = batches[0]["input_ids"].device
     use_mlm = mlm_weight > 0
     states, sequence_parts, structure_parts, sizes = [], [], [], []
@@ -93,7 +90,8 @@ def cached_backward(
     total_residues = sum(sizes)
     latent_value, mlm_value, offset = 0.0, 0.0, 0
     for begin in range(0, len(batches), pool_microbatches):
-        pool_size = sum(sizes[begin : begin + pool_microbatches])
+        pool_end = min(begin + pool_microbatches, len(batches))
+        pool_size = sum(sizes[begin:pool_end])
         if pool_size < 2:
             raise ValueError("A contrastive pool needs at least two residues.")
         for start in range(0, pool_size, anchor_chunk_size):
@@ -131,17 +129,17 @@ def cached_backward(
                 output["structure"].to(structure_gradient.dtype)
                 * structure_gradient[offset : offset + size]
             ).sum()
+            surrogate.backward()
+            del output, surrogate
             if use_mlm:
                 restore_rng(mlm_state, device)
                 logits = forward(model, batch, align=False)["mlm_logits"]
                 mlm_state = capture_rng(device)
                 mlm = mlm_sum(logits, batch["mlm_labels"]) / max(1, masked_count)
-                surrogate = surrogate + mlm_weight * mlm
+                (mlm_weight * mlm).backward()
                 mlm_value += float(mlm.detach())
                 del logits, mlm
-            surrogate.backward()
             offset += size
-            del output, surrogate
     finally:
         restore_rng(mlm_state, device)
     metrics: dict[str, float | int] = {
@@ -209,7 +207,7 @@ def gradient_norms(model: AlignmentModel) -> dict[str, float]:
 @torch.no_grad()
 def validate(
     model: AlignmentModel,
-    records: list[Record],
+    records: Sequence[Record] | ShardedDataset,
     seed: int,
     device: torch.device,
     *,
@@ -228,22 +226,34 @@ def validate(
     rng = capture_rng(device)
     model.eval()
     generator = torch.Generator().manual_seed(seed)
-    ordered = sorted(records, key=lambda row: (row.source, row.id))
+    stream: Iterator[Record]
+    if isinstance(records, ShardedDataset):
+        total_proteins = records.val_count
+        stream = records.iter_split("validation", batch_size=microbatch_size)
+    else:
+        total_proteins = len(records)
+        stream = iter(records)
     per_source: dict[str, list[float]] = {}
     latent_sum, correct, aligned = 0.0, 0, 0
     try:
         with tqdm(
-            total=len(ordered),
+            total=total_proteins,
             desc="Validation",
             unit="protein",
             leave=False,
             dynamic_ncols=True,
         ) as progress:
-            for begin in range(0, len(ordered), pool_proteins):
-                pool = ordered[begin : begin + pool_proteins]
+            processed = 0
+            while processed < total_proteins:
+                pool_target = min(pool_proteins, total_proteins - processed)
                 sequence_parts, structure_parts = [], []
-                for micro in range(0, len(pool), microbatch_size):
-                    rows = pool[micro : micro + microbatch_size]
+                in_pool = 0
+                while in_pool < pool_target:
+                    rows = list(
+                        islice(stream, min(microbatch_size, pool_target - in_pool))
+                    )
+                    if not rows:
+                        raise ValueError("Validation stream ended unexpectedly.")
                     batch = collate_records(
                         rows, generator, device, vocabulary=vocabulary, mlm=mlm
                     )
@@ -255,6 +265,8 @@ def validate(
                         entry[1] += int((labels != -100).sum())
                     sequence_parts.append(output["sequence"].float())
                     structure_parts.append(output["structure"].float())
+                    in_pool += len(rows)
+                    processed += len(rows)
                     progress.update(len(rows))
                 sequence, structure = (
                     torch.cat(sequence_parts),
@@ -271,6 +283,9 @@ def validate(
                     correct += int((predicted == target).sum())
                 aligned += len(sequence)
     finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
         model.train(was_training)
         restore_rng(rng, device)
     if not per_source or any(count == 0 for _, count in per_source.values()):
@@ -285,7 +300,7 @@ def validate(
         "retrieval_accuracy": correct / aligned,
         "masked_residues": count,
         "aligned_residues": aligned,
-        "proteins": len(records),
+        "proteins": total_proteins,
         "sources": source_means,
         "balanced_mlm": sum(source_means.values()) / len(source_means),
     }

@@ -12,10 +12,6 @@ BASE_VOCAB = [
 ]
 
 
-def feature_columns(dimension):
-    return [f"embedding_{index:04d}" for index in range(dimension)]
-
-
 def write_tokenizer(root, vocab=BASE_VOCAB):
     root.mkdir(exist_ok=True)
     tokens = {token: index for index, token in enumerate(vocab)}

@@ -40,15 +40,15 @@ CPU. Explicit overrides are available: `training.device=cuda:0`, or
 
 ### Use a pre-downloaded Hugging Face dataset
 
-Download the dataset before launching training, keeping `dataset.json` and its
-relative embedding paths together. Point `dataset.path` at the downloaded
-directory, not the manifest file:
+Download the dataset before launching training, keeping `train/`, `validation/`,
+and optional `dataset.json` together. Point `dataset.path` at the downloaded
+directory:
 
 ```bash
 dataset.path=/absolute/path/to/miae-l-embeddings
 ```
 
-Training finds `dataset.json` inside that directory without contacting the Hub.
+Training reads the Parquet shards from that directory without contacting the Hub.
 Use an absolute path, `./...` or `~/...` to make local intent explicit; a missing
 local path fails rather than falling back to a Hub download. Leave
 `dataset.revision` unset for local data. For reproducibility, pin and record the
@@ -71,15 +71,16 @@ when the requested revision is a branch or omitted.
 
 Cache placement uses standard Hugging Face settings such as `HF_HOME` and
 `HF_HUB_CACHE`; there is no dataset-specific cache setting. Authenticate separately
-for private datasets. Inputs are read-only. For either source, the manifest
-defaults to `dataset.json`; override `dataset.manifest_file` for a nested manifest.
+for private datasets. Inputs are read-only. For either source, optional provenance
+metadata defaults to `dataset.json`; override `dataset.metadata_file` if stored at
+a nested relative path.
 
 ## What training does
 
 Each optimizer update combines two objectives:
 
 1. **Masked language modeling (MLM):** predict selected residues from corrupted
-   sequences using the pretrained MLM decoder. By default, 15% of residues are
+   sequences using the pretrained MLM decoder. By default, 10% of residues are
    selected; of those, 80% become MASK, 10% become a uniformly sampled vocabulary
    token, and 10% remain unchanged.
 2. **Latent alignment:** match each clean-sequence residue representation to its
@@ -104,12 +105,14 @@ fixed; **no teacher encoder is loaded**.
 Set `mlm.loss_weight=0` for **latent-only** training, which skips the MLM
 forward and roughly halves the compute per update.
 
-Training runs for `training.epochs` passes over the training split (default 1),
-reshuffled each epoch; proteins that do not fill a last batch are skipped for
-that epoch. To train for a fixed number of updates instead (for example a short
-run to limit overfitting), set `training.max_steps`, which overrides
-`training.epochs`. The student is exported after every epoch and at the end of
-training.
+Training runs for `training.epochs` passes over the training split (default 1);
+any remainder smaller than `training.batch_size` is kept as a partial final batch
+rather than dropped. Epoch 1 replays the frozen `order_index` order and subsequent
+epochs reshuffle deterministically.
+To train for a fixed number of updates instead, set `training.max_steps`, which
+overrides `training.epochs`. Set `training.checkpoint_steps` to export additional
+evaluable student checkpoints (`step_<N>/amplify/`) at chosen optimizer updates.
+The student is exported after every epoch and at the end of training.
 
 To fine-tune with **LoRA** instead of updating the whole student, set
 `lora.enabled=true`. The student is frozen and low-rank adapters are trained on
@@ -125,7 +128,7 @@ These differ deliberately from the reference paper and its legacy code:
 - **Pre-norm alignment features.** Sequence features are taken just *before* the
   encoder's final normalization, rather than from the post-norm last layer.
 - **Large contrastive pool.** Negatives come from a pool of
-  `alignment.pool_proteins` proteins (default 256) spread across microbatches,
+  `alignment.pool_proteins` proteins (default 512) spread across microbatches,
   using a gradient cache to keep memory low.
 - **Separate clean forward.** Alignment features come from an unmasked forward,
   separate from the masked MLM forward.
@@ -143,23 +146,24 @@ The supplied YAML uses:
 | --- | --- | --- |
 | `training.epochs` | 1 | Passes over the training split; the student is exported after each |
 | `training.max_steps` | `null` | Number of updates; overrides `training.epochs` when set |
-| `training.batch_size` | 256 | Proteins contributing to one optimizer update |
-| `alignment.pool_proteins` | 256 | Proteins sharing contrastive negatives; one pool per update |
+| `training.checkpoint_steps` | `[]` | Optional optimizer steps for intermediate `step_<N>/amplify/` exports |
+| `training.batch_size` | 1024 | Proteins contributing to one optimizer update |
+| `alignment.pool_proteins` | 512 | Proteins sharing contrastive negatives; two pools per update |
 | `training.microbatch_size` | 32 | Proteins processed in each model forward |
 | `training.anchor_chunk_size` | 1024 | Residue anchors processed per contrastive similarity block |
 | `alignment.loss` | `infonce` | Alignment loss: `infonce` or `siglip` |
 | `alignment.projection_dim` | 512 | Shared sequence/structure embedding dimension |
 | `mlm.loss_weight` | 1.0 | MLM contribution to the total loss |
+| `mlm.mask_probability` | 0.10 | Fraction of residues selected for MLM corruption |
 | `alignment.loss_weight` | 0.5 | Alignment contribution to the total loss |
-| `training.encoder_lr` | `3e-6` | Learning rate for the pretrained encoder and MLM decoder (or LoRA adapters) |
+| `training.encoder_lr` | `5e-5` | Learning rate for the pretrained encoder and MLM decoder (or LoRA adapters) |
 | `training.head_lr` | `1e-3` | Learning rate for projections, temperature and SigLIP bias |
 | `training.validation_interval` | 25 | Optimizer updates between diagnostic validations |
 | `lora.enabled` | `false` | Train low-rank adapters instead of the whole student |
 | `lora.rank` / `lora.alpha` | 8 / 16 | Adapter rank and scaling (`alpha / rank`) |
 
 The batch size must be a multiple of the pool size, and the microbatch size must
-divide the pool size. The batch size must not exceed the number of training
-proteins.
+divide the pool size.
 
 **Microbatch size and anchor chunk size control different memory costs.**
 Microbatches limit model-forward memory; anchor chunks limit similarity-matrix
@@ -232,28 +236,25 @@ longest actual sequence plus those two tokens. Inputs are never cropped.
 
 ### Embedding dataset
 
+Precomputed embeddings are stored as sharded Parquet files (either a local
+directory or a Hugging Face Hub dataset ID cached locally via
+`snapshot_download`):
+
 ```text
-dataset.json
-embeddings/
-  protein-a.parquet
-  protein-b.parquet
-  ...
+dataset.json              # optional metadata recorded in run.json
+train/part-00000.parquet ...
+validation/part-00000.parquet ...
 ```
 
-The manifest contains `metadata` and `records`. Records identify the protein,
-chain, source, train/validation split, uppercase sequence, ordered residue IDs,
-and relative embedding path.
+Each row is one protein with required columns `order_index` (`int64`, strictly
+increasing per split), `id`, `source`, `split` (`"train"` or `"validation"`),
+`sequence` (`large_string` or `string`), `length` (`int32`), and `embeddings`
+(`list<fixed_size_list<float32, D>>`, shape `[length, D]`). Startup validates
+schemas and metadata without loading all embeddings into RAM; training and
+validation stream shards lazily from disk.
 
-Only `parquet_per_protein_v1` is supported. Each file contains one row per
-residue, row-identity columns and float32 embedding features.
-`metadata.embedding_schema.feature_columns` defines their order and dimension.
-Every file is checked at startup, so a bad file stops the run before training.
-
-Teacher details in `metadata.structural_teacher` are optional provenance, not
-training settings. No teacher identity is required.
-Supplied dimension declarations must agree with the feature columns; model and
-revision declarations must agree when present in both manifest and file metadata.
-Original dataset metadata is preserved in the run's provenance.
+Original dataset metadata in `dataset.json` (when present) is preserved in the
+run's provenance.
 
 Training IDs and sequences must be unique, and train/validation splits must be
 nonempty and sequence-disjoint. Input validation does not establish biological
@@ -263,6 +264,7 @@ independence: audit homology and downstream benchmark overlap separately.
 
 ```text
 <output_dir>/
+  step_<N>/amplify/    # Optional intermediate exports from training.checkpoint_steps
   epoch_1/amplify/     # Export after epoch 1 (only if training continues past it)
   ...
   epoch_<N-1>/amplify/
@@ -270,15 +272,15 @@ independence: audit homology and downstream benchmark overlap separately.
   run.json             # Resolved settings, provenance, metrics and exports
 ```
 
-Pass **`<output_dir>/amplify`** (or any `epoch_<k>/amplify`) to downstream evaluation
-as the model checkpoint. `run.json` lists every export under `checkpoints`, with its
-epoch, update step and validation metrics.
+Pass **`<output_dir>/amplify`** (or any `step_<N>/amplify` / `epoch_<k>/amplify`)
+to downstream evaluation as the model checkpoint. `run.json` lists every export
+under `checkpoints`, with its epoch, update step and validation metrics.
 It does not need the original student directory or structure embeddings. Load
 checkpoint-owned code in a fresh process to avoid global model/kernel
 registration collisions.
 
 `run.json` is written before training with the resolved settings and provenance,
 updated after each intermediate export, then updated with final metrics and a
-completed status after the final export. If
-interrupted, retain the incomplete output for diagnosis and restart with a fresh
+completed status after the final export (or `"failed"` with error details if
+interrupted). Retain an incomplete output for diagnosis and restart with a fresh
 directory. It records input paths and metadata but does not contain file hashes.

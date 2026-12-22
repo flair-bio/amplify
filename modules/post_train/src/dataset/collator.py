@@ -7,10 +7,7 @@ from collections.abc import Sequence
 import torch
 
 from modules.post_train.src.config import MLMConfig
-from modules.post_train.src.dataset.manifest import (
-    Record,
-    read_embeddings,
-)
+from modules.post_train.src.dataset.dataset import Record
 from modules.post_train.src.model.tokenization import Vocabulary
 
 Batch = dict[str, torch.Tensor]
@@ -37,7 +34,7 @@ def collate_records(
         clean[index, : length + 2] = torch.tensor(vocabulary.encode(row.sequence))
         attention[index, : length + 2] = True
         residues[index, 1 : length + 1] = True
-        vectors.append(torch.from_numpy(read_embeddings(row)))
+        vectors.append(torch.from_numpy(row.embeddings))
     masked, labels = clean.clone(), torch.full_like(clean, -100)
     chosen = (
         torch.rand(clean.shape, generator=generator) < mlm.mask_probability
