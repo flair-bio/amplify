@@ -129,17 +129,17 @@ def cached_backward(
                 output["structure"].to(structure_gradient.dtype)
                 * structure_gradient[offset : offset + size]
             ).sum()
+            surrogate.backward()
+            del output, surrogate
             if use_mlm:
                 restore_rng(mlm_state, device)
                 logits = forward(model, batch, align=False)["mlm_logits"]
                 mlm_state = capture_rng(device)
                 mlm = mlm_sum(logits, batch["mlm_labels"]) / max(1, masked_count)
-                surrogate = surrogate + mlm_weight * mlm
+                (mlm_weight * mlm).backward()
                 mlm_value += float(mlm.detach())
                 del logits, mlm
-            surrogate.backward()
             offset += size
-            del output, surrogate
     finally:
         restore_rng(mlm_state, device)
     metrics: dict[str, float | int] = {
