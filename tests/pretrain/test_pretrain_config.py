@@ -101,6 +101,25 @@ def test_eval_steps_requires_val_holdout_modulus(valid_config_dict):
         PretrainConfig(**valid_config_dict)
 
 
+def test_default_context_and_batch_scaling():
+    config = load_and_parse(MAIN_CONFIG, PretrainConfig)
+
+    assert config.model.max_position_embeddings == 8192
+    assert config.tokenizer.max_length == 8192
+    assert config.collator.max_length == 8192
+    assert config.dataloader.max_tokens == 62500
+    assert config.trainer.gradient_accumulation_steps == 16
+    assert config.trainer.gradient_accumulation_schedule == [(90000, 64)]
+
+
+def test_collator_max_length_cannot_exceed_max_position_embeddings(valid_config_dict):
+    valid_config_dict["model"]["max_position_embeddings"] = 2048
+    valid_config_dict["collator"]["max_length"] = 8192
+
+    with pytest.raises(ValidationError, match="max_position_embeddings"):
+        PretrainConfig(**valid_config_dict)
+
+
 # ---------------------------------------------------------------------------
 # Plain dict parsing
 # ---------------------------------------------------------------------------

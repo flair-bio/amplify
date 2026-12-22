@@ -45,3 +45,12 @@ class PretrainConfig(BaseModel):
                 "set (currently None, so no validation split is created)."
             )
         return self
+
+    @model_validator(mode="after")
+    def _check_collator_within_context(self) -> "PretrainConfig":
+        if self.collator.max_length > self.model.max_position_embeddings:
+            raise ValueError(
+                f"`collator.max_length` ({self.collator.max_length}) cannot exceed "
+                f"`model.max_position_embeddings` ({self.model.max_position_embeddings})."
+            )
+        return self

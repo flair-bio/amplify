@@ -218,10 +218,10 @@ most `max_tokens` tokens, and each GPU processes its own batch. Tokens per optim
 max_tokens × gradient_accumulation_steps × num_processes
 ```
 
-`config.yaml` gives 2M tokens per step on 8 GPUs (62500 × 4 × 8), and
-`trainer.gradient_accumulation_schedule: [[90000, 16]]` raises it to 8M for the LR
+`config.yaml` gives 8M tokens per step on 8 GPUs (62500 × 16 × 8), and
+`trainer.gradient_accumulation_schedule: [[90000, 64]]` raises it to 32M for the LR
 decay (the last 10K of the 100K steps). The 120M overlay uses 65536 tokens per GPU
-(~1M tokens per step on 4 GPUs, 4M in the decay). When changing the GPU count,
+(~4M tokens per step on 4 GPUs, 16M in the decay). When changing the GPU count,
 scale `gradient_accumulation_steps` and the schedule counts together to keep
 these constant. `trainer.max_steps` sets the run length (`num_epochs` is ignored
 when it is set), and `scheduler.num_training_steps` sets the LR schedule length;
@@ -241,7 +241,7 @@ Append these overrides to the launch command above, or put them in an overlay YA
 | Short test run | `trainer.max_steps=500 trainer.save_steps=100 trainer.gradient_accumulation_schedule=null trainer.hf_save_at_steps=null trainer.average_hf_checkpoints=false` |
 | Debug without `torch.compile` | `trainer.compile=false` |
 | Log to W&B online | `wandb.enabled=true wandb.mode=online wandb.run_name=my_run` |
-| Fit in less GPU memory, same tokens per step | `dataloader.max_tokens=31250 trainer.gradient_accumulation_steps=8 trainer.gradient_accumulation_schedule=[[90000,32]]` (default 62500 × 4, 16 in the decay) |
+| Fit in less GPU memory, same tokens per step | `dataloader.max_tokens=31250 trainer.gradient_accumulation_steps=32 trainer.gradient_accumulation_schedule=[[90000,128]]` (default 62500 × 16, 64 in the decay) |
 
 ### Config schema
 
@@ -467,7 +467,7 @@ dataset.sources.custom.cluster_column=cluster_rep_at_30
 | `mlm_probability` | `0.10` | Base masking probability (training and validation) |
 | `masking_type` | `fixed` | `fixed`, `beta`, or `cosine` |
 | `masking_k` | `10` | Concentration parameter for the beta schedule |
-| `max_length` | `512` | Truncation length |
+| `max_length` | `8192` | Truncation length |
 | `packing` | `true` | Emit a packed variable-length attention batch instead of a padded one |
 | `pad_to_multiple_of` | `null` | Round padded length up to a multiple of this value |
 | `random_truncate` | `true` | Sample a random window when truncating, instead of always taking the prefix |
@@ -492,7 +492,7 @@ The tokenizer is **character-level**: one token per amino acid, plus special tok
 | `num_hidden_layers` | `32` | Encoder blocks |
 | `num_attention_heads` | `10` | Attention heads (`head_dim` 96) |
 | `intermediate_size` | `2560` | SwiGLU inner dimension |
-| `max_position_embeddings` | `2048` | Maximum context length supported by RoPE |
+| `max_position_embeddings` | `8192` | Maximum context length supported by RoPE |
 | `rope_theta` | `10000.0` | RoPE base frequency |
 | `vocab_size` | `32` | Must match the tokenizer vocabulary |
 | `norm_eps` | `1e-5` | RMSNorm epsilon |
@@ -570,8 +570,8 @@ The default warmup-stable-decay (WSD) schedule warms up to the peak LR, holds it
 | `num_epochs` | `1` | Number of epochs (ignored when `max_steps` is set) |
 | `max_steps` | `100000` | Stop after N optimizer steps; overrides `num_epochs` |
 | `max_grad_norm` | `1.0` | Gradient clipping norm |
-| `gradient_accumulation_steps` | `4` | Micro-batches per optimizer step; must match the `Accelerator` |
-| `gradient_accumulation_schedule` | `[[90000, 16]]` | `[step, count]` pairs: accumulation count applied from each step on (here 4x batch for the LR decay). A list, so an overlay or CLI override replaces it |
+| `gradient_accumulation_steps` | `16` | Micro-batches per optimizer step; must match the `Accelerator` |
+| `gradient_accumulation_schedule` | `[[90000, 64]]` | `[step, count]` pairs: accumulation count applied from each step on (here 4x batch for the LR decay). A list, so an overlay or CLI override replaces it |
 | `output_dir` | `runs/350M` | Root for all run artifacts |
 | `resume_from_checkpoint` | `null` | Checkpoint directory to resume from |
 | `logging_steps` | `100` | Log metrics every N optimizer steps |
