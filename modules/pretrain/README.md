@@ -95,7 +95,8 @@ Prepare sources   →  Plan the epoch  →  Batch, tokenize  →  Train loop  �
 Each data source is a table (local Parquet files or a HuggingFace Hub dataset),
 normally the assembled output of [`modules/data`](../data/README.md). Ready-to-use
 assembled datasets are on the Hub (see `flair-bio/uniref`, `flair-bio/bfd`,
-`flair-bio/mgnify`, `flair-bio/oas`) and are also the defaults in `configs/config.yaml`.
+`flair-bio/mgnify`, `flair-bio/oas`, `flair-bio/oas-nano`) and are also the
+defaults in `configs/config.yaml`.
 
 | Column | Required | Description |
 |---|---|---|
@@ -234,10 +235,10 @@ Append these overrides to the launch command above, or put them in an overlay YA
 
 | Goal | Overrides |
 |---|---|
-| Train on one source only (e.g. UniRef) | `dataset.sources.bfd.sampling_fraction=0 dataset.sources.mgnify.sampling_fraction=0 dataset.sources.oas.sampling_fraction=0` |
+| Train on one source only (e.g. UniRef) | `dataset.sources.bfd.sampling_fraction=0 dataset.sources.mgnify.sampling_fraction=0 dataset.sources.oas.sampling_fraction=0 dataset.sources.oas_nano.sampling_fraction=0` |
 | Use local parquet instead of the Hub | `dataset.sources.uniref.type=parquet dataset.sources.uniref.path='/path/to/uniref_assembled/*.parquet'` |
 | Use the 120M model | Add `modules/pretrain/configs/120M.yaml` after `config.yaml` |
-| Short test run | `trainer.max_steps=500 trainer.eval_steps=100 trainer.save_steps=100 trainer.gradient_accumulation_schedule=null trainer.hf_save_at_steps=null trainer.average_hf_checkpoints=false` |
+| Short test run | `trainer.max_steps=500 trainer.save_steps=100 trainer.gradient_accumulation_schedule=null trainer.hf_save_at_steps=null trainer.average_hf_checkpoints=false` |
 | Debug without `torch.compile` | `trainer.compile=false` |
 | Log to W&B online | `wandb.enabled=true wandb.mode=online wandb.run_name=my_run` |
 | Fit in less GPU memory, same tokens per step | `dataloader.max_tokens=31250 trainer.gradient_accumulation_steps=8 trainer.gradient_accumulation_schedule=[[90000,32]]` (default 62500 × 4, 16 in the decay) |
@@ -363,11 +364,11 @@ with probability 1/*n* per epoch. The curriculum threshold ramps from `start_sco
 
 | Field | Default | Description |
 |---|---|---|
-| `sources` | Hub defaults for `bfd`/`mgnify`/`uniref`/`oas` | Mapping of name → data source (see below); at least one required. Overridable per source via CLI dotlist without editing `config.yaml` — remove a source (`sampling_fraction=0`), switch its `type` (`hub`↔`parquet`), or add a new source name entirely (see [Real pretraining runs](#real-pretraining-runs)). An empty/all-zero-fraction `sources` raises a clear `ValueError` at startup. |
+| `sources` | Hub defaults for `bfd`/`mgnify`/`uniref`/`oas`/`oas_nano` | Mapping of name → data source (see below); at least one required. Overridable per source via CLI dotlist without editing `config.yaml` — remove a source (`sampling_fraction=0`), switch its `type` (`hub`↔`parquet`), or add a new source name entirely (see [Real pretraining runs](#real-pretraining-runs)). An empty/all-zero-fraction `sources` raises a clear `ValueError` at startup. |
 | `score_column` | `red_score` | Column holding quality scores (`RED` from the data pipeline) |
 | `score_curriculum` | `type: linear, start_score: 0.01, end_score: 0.01, ramp_epochs: 1` | `type` (`linear`/`cosine`/`exponential`), `start_score`, `end_score`, `ramp_epochs` |
 | `val_min_score` | `0.0` | Minimum score for a row to be eligible for validation |
-| `val_holdout_modulus` | `200` | A cluster is held out for validation when `hash(cluster) % modulus == 0` |
+| `val_holdout_modulus` | `null` | A cluster is held out for validation when `hash(cluster) % modulus == 0`; `null` disables the validation holdout and trains on all clusters |
 | `seed` | `25` | Base seed; combined with the epoch number to vary sampling |
 | `num_proc` | `12` | Processes for the one-time cache build: the initial parquet/hub load into Arrow (parallel over files) and the split pass. Not part of the cache key, so it can differ between runs |
 | `split_writer_batch_size` | `100000` | Rows per Arrow batch written by the split pass. Not part of the cache key |
@@ -574,7 +575,7 @@ The default warmup-stable-decay (WSD) schedule warms up to the peak LR, holds it
 | `output_dir` | `runs/350M` | Root for all run artifacts |
 | `resume_from_checkpoint` | `null` | Checkpoint directory to resume from |
 | `logging_steps` | `100` | Log metrics every N optimizer steps |
-| `eval_steps` | `1000` | Run validation every N steps |
+| `eval_steps` | `null` | Run validation every N steps (requires `dataset.val_holdout_modulus` to be set) |
 | `save_steps` | `10000` | Save resumable state every N steps |
 | `hf_save_steps` | `10000` | Save a portable HF checkpoint every N steps |
 | `hf_save_at_steps` | `[98000, 98500, 99000, 99500, 100000]` | Extra steps at which to save an HF checkpoint (here the end of the decay, for averaging); combined with `hf_save_steps` |
@@ -637,7 +638,7 @@ GPU time. The single-node wrapper also checks and warms the caches before launch
 
 ### Real pretraining runs
 
-Once the smoke test passes, launch a full-size run. `configs/config.yaml` **is** the 350M-class recipe (standalone, runnable as-is, and ships with working Hugging Face Hub defaults for `bfd`/`mgnify`/`uniref`/`oas`); for 120M, merge `120M.yaml` on top (see [Running and Configuring](#running-and-configuring) for CLI overrides, resuming, and merging configs). To point at local Parquet data instead of the Hub for a given cluster, override `dataset.sources.*` via CLI dotlist (see [Dataset](#dataset) for the full override options — removing a source, switching its type, or adding a new one):
+Once the smoke test passes, launch a full-size run. `configs/config.yaml` **is** the 350M-class recipe (standalone, runnable as-is, and ships with working Hugging Face Hub defaults for `bfd`/`mgnify`/`uniref`/`oas`/`oas_nano`); for 120M, merge `120M.yaml` on top (see [Running and Configuring](#running-and-configuring) for CLI overrides, resuming, and merging configs). To point at local Parquet data instead of the Hub for a given cluster, override `dataset.sources.*` via CLI dotlist (see [Dataset](#dataset) for the full override options — removing a source, switching its type, or adding a new one):
 
 ```bash
 uv run accelerate launch --multi_gpu --num_processes 4 --mixed_precision bf16 \

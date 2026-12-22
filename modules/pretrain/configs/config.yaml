@@ -119,7 +119,7 @@ dataset:
       cluster_column: cluster_rep_at_70
       split_column: cluster_rep_at_30
       extra_cluster_columns: [cluster_rep_at_30, cluster_rep_at_40, cluster_rep_at_50, cluster_rep_at_60, cluster_rep_at_70, cluster_rep_at_80, cluster_rep_at_90]
-      sampling_fraction: 0.1
+      sampling_fraction: 0.02
       madvise_random: true   # 260GiB is too large for page cache
     mgnify:
       type: hub
@@ -128,7 +128,7 @@ dataset:
       cluster_column: cluster_rep_at_70
       split_column: cluster_rep_at_30
       extra_cluster_columns: [cluster_rep_at_30, cluster_rep_at_40, cluster_rep_at_50, cluster_rep_at_60, cluster_rep_at_70, cluster_rep_at_80, cluster_rep_at_90]
-      sampling_fraction: 0.1
+      sampling_fraction: 0.14
       madvise_random: true   # 404 GiB is too large for page cache
     uniref:
       type: hub
@@ -143,11 +143,20 @@ dataset:
       type: hub
       repo_id: "flair-bio/oas"
       split: train
-      cluster_column: cluster_rep_at_95   # OAS contains 99-80% thresholds
+      cluster_column: cluster_rep_at_90   # OAS contains 99-80% thresholds
       split_column: cluster_rep_at_90
       extra_cluster_columns: [cluster_rep_at_80, cluster_rep_at_85, cluster_rep_at_90, cluster_rep_at_91, cluster_rep_at_92, cluster_rep_at_93, cluster_rep_at_94, cluster_rep_at_95, cluster_rep_at_96, cluster_rep_at_97, cluster_rep_at_98, cluster_rep_at_99]
       sampling_fraction: 1.0
       madvise_random: false  # 400 MiB fits in page cache
+    oas_nano:
+      type: hub
+      repo_id: "flair-bio/oas-nano"
+      split: train
+      cluster_column: cluster_rep_at_90   # OAS-nano contains 99-80% thresholds
+      split_column: cluster_rep_at_90
+      extra_cluster_columns: [cluster_rep_at_80, cluster_rep_at_85, cluster_rep_at_90, cluster_rep_at_91, cluster_rep_at_92, cluster_rep_at_93, cluster_rep_at_94, cluster_rep_at_95, cluster_rep_at_96, cluster_rep_at_97, cluster_rep_at_98, cluster_rep_at_99]
+      sampling_fraction: 0.07
+      madvise_random: false  # ~5.6 GiB fits in page cache
   score_column: red_score
   score_curriculum:
     type: linear       # "linear", "cosine", or "exponential"
@@ -155,7 +164,7 @@ dataset:
     end_score: 0.01
     ramp_epochs: 1
   val_min_score: 0.0
-  val_holdout_modulus: 200
+  val_holdout_modulus: null      # null = no holdout (train on all clusters); set e.g. 200 to enable validation
   seed: 25
   num_proc: 12                   # processes for the one-time score-filter map
   split_writer_batch_size: 100000  # rows per Arrow batch in the cached splits
@@ -185,7 +194,7 @@ trainer:
   output_dir: "runs/350M"
   resume_from_checkpoint: null
   logging_steps: 100
-  eval_steps: 1000
+  eval_steps: null
   save_steps: 10000
   hf_save_steps: 10000
   # Exports averaged into the final model (hf_checkpoints/averaged) at the end of

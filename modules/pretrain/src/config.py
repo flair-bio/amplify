@@ -5,7 +5,7 @@ Use :func:`modules.core.utils.config_loader.load_and_parse` to build an
 instance from YAML files and optional CLI dotlist overrides.
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from modules.pretrain.src.dataset.collator import CollatorConfig
 from modules.pretrain.src.dataset.dataloader import DataLoaderConfig
@@ -33,3 +33,15 @@ class PretrainConfig(BaseModel):
     ddp: DDPConfig
     loss: LossConfig = Field(default_factory=LossConfig)
     wandb: WandbConfig = Field(default_factory=WandbConfig)
+
+    @model_validator(mode="after")
+    def _check_eval_requires_val_holdout(self) -> "PretrainConfig":
+        if (
+            self.trainer.eval_steps is not None
+            and self.dataset.val_holdout_modulus is None
+        ):
+            raise ValueError(
+                "`trainer.eval_steps` requires `dataset.val_holdout_modulus` to be "
+                "set (currently None, so no validation split is created)."
+            )
+        return self

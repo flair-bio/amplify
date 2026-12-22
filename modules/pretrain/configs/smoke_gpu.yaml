@@ -36,6 +36,9 @@ dataset:
       sampling_fraction: 0.0
     uniref:
       sampling_fraction: 0.0
+    oas_nano:
+      sampling_fraction: 0.0
+  val_holdout_modulus: 200
 
 dataloader:
   max_tokens: 16384

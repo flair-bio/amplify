@@ -305,6 +305,62 @@ class TestLossWiring:
         assert model.config.pretraining_loss == {"type": "focal", "gamma": 0.25}
 
 
+class TestValidationWiring:
+    def test_skips_val_dataloader_when_holdout_is_disabled(self, config):
+        config.dataset.val_holdout_modulus = None
+        config.trainer.eval_steps = None
+        accelerator = MagicMock()
+        accelerator.prepare.side_effect = lambda *o: o if len(o) > 1 else o[0]
+        with (
+            patch.object(run_pretrain, "load_and_parse", return_value=config),
+            patch.object(run_pretrain, "setup_runtime", return_value=accelerator),
+            patch.object(run_pretrain, "setup_tracking"),
+            patch.object(run_pretrain, "get_amplify_masked_lm"),
+            patch.object(run_pretrain, "get_tokenizer"),
+            patch.object(run_pretrain, "get_optimizer"),
+            patch.object(run_pretrain, "get_scheduler"),
+            patch.object(run_pretrain, "get_collator"),
+            patch.object(run_pretrain, "prepare_sources", return_value=[]),
+            patch.object(run_pretrain, "ConcatDataset"),
+            patch.object(run_pretrain, "build_split_dataloader") as build_dl,
+            patch.object(run_pretrain, "Trainer") as trainer_cls,
+            patch.object(run_pretrain.sys, "argv", ["run_pretrain.py", "cfg.yaml"]),
+        ):
+            run_pretrain.main()
+
+        build_dl.assert_not_called()
+        assert trainer_cls.call_args.kwargs["val_dataloader"] is None
+
+    def test_builds_val_dataloader_when_holdout_is_enabled(self, config):
+        config.dataset.val_holdout_modulus = 200
+        config.trainer.eval_steps = 100
+        accelerator = MagicMock()
+        accelerator.prepare.side_effect = lambda *o: o if len(o) > 1 else o[0]
+        sentinel_val_dl = object()
+        with (
+            patch.object(run_pretrain, "load_and_parse", return_value=config),
+            patch.object(run_pretrain, "setup_runtime", return_value=accelerator),
+            patch.object(run_pretrain, "setup_tracking"),
+            patch.object(run_pretrain, "get_amplify_masked_lm"),
+            patch.object(run_pretrain, "get_tokenizer"),
+            patch.object(run_pretrain, "get_optimizer"),
+            patch.object(run_pretrain, "get_scheduler"),
+            patch.object(run_pretrain, "get_collator"),
+            patch.object(run_pretrain, "prepare_sources", return_value=[]),
+            patch.object(run_pretrain, "ConcatDataset"),
+            patch.object(
+                run_pretrain, "build_split_dataloader", return_value=sentinel_val_dl
+            ) as build_dl,
+            patch.object(run_pretrain, "Trainer") as trainer_cls,
+            patch.object(run_pretrain.sys, "argv", ["run_pretrain.py", "cfg.yaml"]),
+        ):
+            run_pretrain.main()
+
+        build_dl.assert_called_once()
+        assert build_dl.call_args.kwargs["split"] == "val"
+        assert trainer_cls.call_args.kwargs["val_dataloader"] is sentinel_val_dl
+
+
 def test_distributed_training_requires_warm_caches_before_runtime(config, monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "8")
     with (
