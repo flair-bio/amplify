@@ -63,6 +63,44 @@ def test_overlays_parse_on_top_of_config(overlay):
     assert config.trainer.max_steps == config.scheduler.num_training_steps
 
 
+def test_default_data_mixture_and_validation_disabled():
+    """config.yaml pins the five-source mixture with pretraining validation disabled."""
+    config = load_and_parse(MAIN_CONFIG, PretrainConfig)
+    sources = config.dataset.sources
+
+    assert set(sources) == {"bfd", "mgnify", "uniref", "oas", "oas_nano"}
+    assert sources["uniref"].sampling_fraction == 1.0
+    assert sources["uniref"].cluster_column == "cluster_rep_at_70"
+    assert sources["mgnify"].sampling_fraction == 0.14
+    assert sources["mgnify"].cluster_column == "cluster_rep_at_70"
+    assert sources["bfd"].sampling_fraction == 0.02
+    assert sources["bfd"].cluster_column == "cluster_rep_at_70"
+    assert sources["oas"].sampling_fraction == 1.0
+    assert sources["oas"].cluster_column == "cluster_rep_at_90"
+    assert sources["oas_nano"].repo_id == "flair-bio/oas-nano"
+    assert sources["oas_nano"].sampling_fraction == 0.07
+    assert sources["oas_nano"].cluster_column == "cluster_rep_at_90"
+    assert config.dataset.val_holdout_modulus is None
+    assert config.trainer.eval_steps is None
+
+
+def test_smoke_gpu_skips_oas_nano_and_enables_validation():
+    config = load_and_parse([MAIN_CONFIG, CONFIGS_DIR / "smoke_gpu.yaml"], PretrainConfig)
+
+    assert config.dataset.sources["oas_nano"].sampling_fraction == 0.0
+    assert config.dataset.sources["oas"].sampling_fraction == 1.0
+    assert config.dataset.val_holdout_modulus == 200
+    assert config.trainer.eval_steps == 50
+
+
+def test_eval_steps_requires_val_holdout_modulus(valid_config_dict):
+    valid_config_dict["dataset"]["val_holdout_modulus"] = None
+    valid_config_dict["trainer"]["eval_steps"] = 100
+
+    with pytest.raises(ValidationError, match="val_holdout_modulus"):
+        PretrainConfig(**valid_config_dict)
+
+
 # ---------------------------------------------------------------------------
 # Plain dict parsing
 # ---------------------------------------------------------------------------

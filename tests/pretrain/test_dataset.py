@@ -757,3 +757,147 @@ class TestExportPreparedSource:
 
         with pytest.raises(ValidationError, match="path"):
             DataSourceConfig(type="prepared", cluster_column=_CLUSTER_COL)
+
+
+class TestDisabledValidationHoldout:
+    """`val_holdout_modulus=None` trains on all rows without building a val split."""
+
+    @staticmethod
+    def _prepare(tmp_path, monkeypatch, *, include_seqlen=True, **cfg_kwargs):
+        import datasets as hf_datasets
+        import pyarrow.parquet as pq
+
+        from modules.pretrain.src.dataset import dataset as dataset_module
+        from modules.pretrain.src.dataset.dataset import (
+            DatasetConfig,
+            DataSourceConfig,
+            prepare_source,
+        )
+
+        data_dir = tmp_path / "parquet"
+        if not data_dir.exists():
+            data_dir.mkdir()
+            ds = _hf_dataset(num_rows=200)
+            if not include_seqlen:
+                ds = ds.remove_columns(["sequence_length"])
+            pq.write_table(ds.data.table, data_dir / "0.parquet")
+
+        monkeypatch.setattr(
+            dataset_module,
+            "load_dataset",
+            lambda *a, **kw: hf_datasets.load_dataset(
+                *a, cache_dir=str(tmp_path / "hf"), **kw
+            ),
+        )
+        monkeypatch.setattr(
+            dataset_module,
+            "load_dataset_builder",
+            lambda *a, **kw: hf_datasets.load_dataset_builder(
+                *a, cache_dir=str(tmp_path / "hf"), **kw
+            ),
+        )
+        source = DataSourceConfig(
+            type="parquet", path=str(data_dir), cluster_column=_CLUSTER_COL
+        )
+        cfg = DatasetConfig(
+            sources={"src": source},
+            score_column="red_score",
+            score_curriculum=CurriculumConfig(
+                start_score=0.0, end_score=0.0, ramp_epochs=1
+            ),
+            val_holdout_modulus=None,
+            cluster_index_cache_dir=tmp_path / "index",
+            **cfg_kwargs,
+        )
+        return source, cfg, prepare_source("src", source, cfg)
+
+    @pytest.mark.parametrize("include_seqlen", [True, False])
+    def test_trains_on_all_rows_and_reloads_with_require_prepared(
+        self, tmp_path, monkeypatch, include_seqlen
+    ):
+        from modules.pretrain.src.dataset.dataset import (
+            build_epoch_plan,
+            prepare_source,
+        )
+
+        source, cfg, prepared = self._prepare(
+            tmp_path, monkeypatch, include_seqlen=include_seqlen, prepare_only=True
+        )
+
+        assert len(prepared.train_dataset) == 200
+        assert prepared.val_dataset is None
+        assert prepared.val_index is None
+
+        # Distributed workers (require_prepared=True) must hit the warm caches.
+        cfg.prepare_only = False
+        reloaded = prepare_source("src", source, cfg, require_prepared=True)
+        assert len(reloaded.train_dataset) == 200
+        assert reloaded.val_dataset is None
+        assert reloaded.train_index.cache_dir == prepared.train_index.cache_dir
+
+        plan = build_epoch_plan([reloaded], epoch=0, seed=0, dataset_cfg=cfg)
+        assert len(plan.row_ids) == reloaded.train_index.num_clusters
+
+        with pytest.raises(ValueError, match="Validation split is disabled"):
+            build_epoch_plan([reloaded], epoch=0, seed=0, dataset_cfg=cfg, split="val")
+
+    def test_export_roundtrip_and_modulus_mismatch_guard(self, tmp_path, monkeypatch):
+        import shutil
+
+        from modules.pretrain.src.dataset.dataset import (
+            DataSourceConfig,
+            prepare_source,
+        )
+
+        _, cfg, built = self._prepare(
+            tmp_path,
+            monkeypatch,
+            prepare_only=True,
+            export_dir=tmp_path / "export",
+            local_stage_dir=tmp_path / "stage",
+        )
+        export_path = tmp_path / "export" / "src"
+        assert (export_path / "train").is_dir()
+        assert not (export_path / "val").exists()
+        assert len(list((export_path / "cluster_index").iterdir())) == 1
+
+        moved = tmp_path / "moved" / "src"
+        shutil.move(export_path, moved)
+        for gone in ("parquet", "hf", "index", "stage"):
+            shutil.rmtree(tmp_path / gone)
+
+        prepared_source = DataSourceConfig(
+            type="prepared", path=str(moved), cluster_column=_CLUSTER_COL
+        )
+        cfg.prepare_only = False
+        cfg.export_dir = None
+        cfg.local_stage_dir = None
+        loaded = prepare_source("src", prepared_source, cfg)
+
+        assert loaded.train_dataset[:] == built.train_dataset[:]
+        assert loaded.val_dataset is None
+        assert loaded.val_index is None
+
+        # Switching val_holdout_modulus on an exported no-val source must raise.
+        cfg_with_val = cfg.model_copy(update={"val_holdout_modulus": 4})
+        with pytest.raises(ValueError, match="val_holdout_modulus"):
+            prepare_source("src", prepared_source, cfg_with_val)
+
+    def test_export_with_val_rejects_loading_with_val_disabled(
+        self, tmp_path, monkeypatch
+    ):
+        from modules.pretrain.src.dataset.dataset import (
+            DataSourceConfig,
+            prepare_source,
+        )
+
+        helper = TestExportPreparedSource()
+        helper._export(tmp_path, monkeypatch)
+        source = DataSourceConfig(
+            type="prepared",
+            path=str(tmp_path / "export" / "src"),
+            cluster_column=_CLUSTER_COL,
+        )
+        cfg = helper._cfg(tmp_path, source, val_holdout_modulus=None)
+        with pytest.raises(ValueError, match="val_holdout_modulus"):
+            prepare_source("src", source, cfg)

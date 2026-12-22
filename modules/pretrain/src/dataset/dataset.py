@@ -204,12 +204,14 @@ class DatasetConfig(BaseModel):
             "across epochs."
         ),
     )
-    val_holdout_modulus: int = Field(
+    val_holdout_modulus: int | None = Field(
         20,
+        gt=0,
         description=(
             "Deterministic validation holdout: a cluster is held out when "
             "hash(cluster_id) % val_holdout_modulus == 0, yielding roughly "
-            "1/val_holdout_modulus of all clusters as validation data."
+            "1/val_holdout_modulus of all clusters as validation data. "
+            "Set to null to disable the validation holdout and train on all clusters."
         ),
     )
     seed: int = Field(
@@ -592,8 +594,8 @@ class PreparedSource:
     sampling_fraction: float
     train_dataset: HFDataset
     train_index: ClusterIndex
-    val_dataset: HFDataset
-    val_index: ClusterIndex
+    val_dataset: HFDataset | None
+    val_index: ClusterIndex | None
     scheduled_train_indexes: dict[int, ClusterIndex] = field(default_factory=dict)
 
     def train_index_for_epoch(self, epoch: int) -> ClusterIndex:
@@ -705,12 +707,14 @@ def _load_and_split_source(
     dataset_cfg: DatasetConfig,
     *,
     require_prepared: bool = False,
-) -> tuple[HFDataset, HFDataset]:
+) -> tuple[HFDataset, HFDataset | None]:
     """Load a parquet/hub source and split it into train/val by cluster.
 
     The holdout uses ``split_column`` (defaulting to ``cluster_column``), and
     the projection carries ``extra_cluster_columns``; together these keep the
-    expensive split+flatten cache valid when ``cluster_column`` changes.
+    expensive split+flatten cache valid when ``cluster_column`` changes. When
+    ``val_holdout_modulus`` is ``None``, the holdout pass is skipped and all
+    rows go to ``train`` with ``val_dataset=None``.
     """
     load_start = time.monotonic()
     logger.info(f"Loading source '{name}' ({source.type})...")
@@ -742,12 +746,13 @@ def _load_and_split_source(
         f"{time.monotonic() - load_start:.1f}s (fingerprint {dataset._fingerprint})"
     )
 
+    has_val = dataset_cfg.val_holdout_modulus is not None
     cluster_col = source.cluster_column
     split_col = source.split_column or cluster_col
     score_col = dataset_cfg.score_column
     if cluster_col not in dataset.column_names:
         raise KeyError(f"Cluster column '{cluster_col}' not found in dataset '{name}'")
-    if split_col not in dataset.column_names:
+    if has_val and split_col not in dataset.column_names:
         raise KeyError(f"Split column '{split_col}' not found in dataset '{name}'")
     if score_col not in dataset.column_names:
         raise KeyError(f"Score column '{score_col}' not found in dataset '{name}'")
@@ -756,17 +761,18 @@ def _load_and_split_source(
             raise KeyError(
                 f"Extra cluster column '{extra}' not found in dataset '{name}'"
             )
-    index_columns = {
-        *source.train_cluster_columns,
-        source.val_cluster_column or cluster_col,
-    }
+    index_columns = set(source.train_cluster_columns)
+    if has_val:
+        index_columns.add(source.val_cluster_column or cluster_col)
     for column in sorted(index_columns - set(dataset.column_names)):
         raise KeyError(f"Cluster column '{column}' not found in dataset '{name}'")
 
     # Sorted so the projection depends on the *set* of cluster columns, not on
     # which one is selected: changing cluster_column then leaves it unchanged
     # and the split+flatten cache still hits.
-    cluster_cols = {split_col, *index_columns, *source.extra_cluster_columns}
+    cluster_cols = {*index_columns, *source.extra_cluster_columns}
+    if has_val:
+        cluster_cols.add(split_col)
     selected_columns = ["sequence", score_col, *sorted(cluster_cols)]
     if "sequence_length" in dataset.column_names:
         selected_columns.append("sequence_length")
@@ -774,6 +780,32 @@ def _load_and_split_source(
     logger.info(
         f"Projected '{name}' to {len(selected_columns)} columns: {selected_columns}"
     )
+
+    if not has_val:
+        if "sequence_length" not in dataset.column_names:
+            fp = _split_fingerprint(source, dataset_cfg, split_col, keep_val=False)
+
+            def require_cached_seqlen(*args: object, **kwargs: object) -> Never:
+                raise RuntimeError(
+                    f"Missing sequence_length cache for '{name}'. Run with "
+                    "dataset.prepare_only=true once per node before accelerate launch."
+                )
+
+            logger.info(
+                f"'sequence_length' missing from '{name}': computing it over "
+                f"{len(dataset):,} rows (full pass)..."
+            )
+            dataset = dataset.map(
+                require_cached_seqlen if require_prepared else _add_sequence_length,
+                batched=True,
+                num_proc=dataset_cfg.num_proc,
+                new_fingerprint=f"{fp}-seqlen",
+            )
+        logger.info(
+            f"'{name}' validation holdout disabled: using all {len(dataset):,} "
+            f"rows for training (fingerprint {dataset._fingerprint})"
+        )
+        return dataset, None
 
     if "sequence_length" not in dataset.column_names and not require_prepared:
         logger.info(
@@ -846,8 +878,8 @@ def _load_and_split_source(
 
 def _load_prepared_source(
     name: str, source: DataSourceConfig, dataset_cfg: DatasetConfig
-) -> tuple[HFDataset, HFDataset]:
-    """Load the train/val splits of a folder written by ``export_prepared_source``.
+) -> tuple[HFDataset, HFDataset | None]:
+    """Load the train (and optional val) splits of an exported prepared folder.
 
     ``load_from_disk`` assigns a fresh fingerprint to a multi-shard dataset,
     so the original is restored from ``meta.json``: the cluster index copied
@@ -857,34 +889,50 @@ def _load_prepared_source(
     root = Path(source.path)
     meta = json.loads((root / "meta.json").read_text())
     # Frozen at export: a changed value here would otherwise be silently ignored.
-    for key, requested in (
-        ("split_column", source.split_column),
-        ("val_holdout_modulus", dataset_cfg.val_holdout_modulus),
+    if dataset_cfg.val_holdout_modulus != meta["val_holdout_modulus"]:
+        raise ValueError(
+            f"Exported source '{name}' ({root}) was built with val_holdout_modulus="
+            f"{meta['val_holdout_modulus']!r}, but {dataset_cfg.val_holdout_modulus!r} "
+            f"is configured. Re-export from parquet/hub to change it, or set it back "
+            f"to {meta['val_holdout_modulus']!r}."
+        )
+    if (
+        meta["val_holdout_modulus"] is not None
+        and source.split_column is not None
+        and source.split_column != meta["split_column"]
     ):
-        if requested is not None and requested != meta[key]:
-            raise ValueError(
-                f"Exported source '{name}' ({root}) was built with {key}="
-                f"{meta[key]!r}, but {requested!r} is configured. Re-export "
-                f"from parquet/hub to change it, or set it back to {meta[key]!r}."
-            )
+        raise ValueError(
+            f"Exported source '{name}' ({root}) was built with split_column="
+            f"{meta['split_column']!r}, but {source.split_column!r} is configured. "
+            f"Re-export from parquet/hub to change it, or set it back to "
+            f"{meta['split_column']!r}."
+        )
     fingerprints = meta["fingerprints"]
     train_dataset = load_from_disk(str(root / "train"))
-    val_dataset = load_from_disk(str(root / "val"))
     train_dataset._fingerprint = fingerprints["train"]
-    val_dataset._fingerprint = fingerprints["val"]
-    for data, columns in (
-        (train_dataset, source.train_cluster_columns),
-        (val_dataset, (source.val_cluster_column or source.cluster_column,)),
-    ):
+    checks: list[tuple[HFDataset, tuple[str, ...]]] = [
+        (train_dataset, source.train_cluster_columns)
+    ]
+    val_dataset: HFDataset | None = None
+    if meta["val_holdout_modulus"] is not None:
+        val_dataset = load_from_disk(str(root / "val"))
+        val_dataset._fingerprint = fingerprints["val"]
+        checks.append(
+            (val_dataset, (source.val_cluster_column or source.cluster_column,))
+        )
+    for data, columns in checks:
         for col in (*columns, dataset_cfg.score_column):
             if col not in data.column_names:
                 raise KeyError(
                     f"Column '{col}' not found in exported source '{name}' ({root}); "
                     f"available: {data.column_names}"
                 )
+    val_summary = (
+        f"{len(val_dataset):,} val rows" if val_dataset is not None else "no val split"
+    )
     logger.info(
         f"Loaded exported source '{name}' from {root}: {len(train_dataset):,} "
-        f"train / {len(val_dataset):,} val rows"
+        f"train / {val_summary}"
     )
     return train_dataset, val_dataset
 
@@ -894,20 +942,23 @@ def export_prepared_source(
     source: DataSourceConfig,
     dataset_cfg: DatasetConfig,
     train_dataset: HFDataset,
-    val_dataset: HFDataset,
+    val_dataset: HFDataset | None,
     indexes: list[ClusterIndex],
 ) -> None:
     """Write a self-contained copy of a prepared source to ``out_dir``.
 
-    Contains ``train/``, ``val/``, ``cluster_index/`` and a ``meta.json`` with the
-    split fingerprints, provenance and the HF cache paths it was built from.
-    Written via a tmp dir and rename, replacing any previous export.
+    Contains ``train/``, optional ``val/``, ``cluster_index/`` and a ``meta.json``
+    with the split fingerprints, provenance and the HF cache paths it was built
+    from. Written via a tmp dir and rename, replacing any previous export.
     """
+    splits: list[tuple[str, HFDataset]] = [("train", train_dataset)]
+    if val_dataset is not None:
+        splits.append(("val", val_dataset))
     hf_cache: dict[str, str | list[str]] = {
         "split_dirs": sorted(
             {
                 str(Path(f["filename"]).parent)
-                for ds in (train_dataset, val_dataset)
+                for _, ds in splits
                 for f in ds.cache_files
             }
         ),
@@ -923,7 +974,7 @@ def export_prepared_source(
     tmp = out_dir.parent / f"{out_dir.name}.tmp-{os.getpid()}"
     shutil.rmtree(tmp, ignore_errors=True)
     num_proc = dataset_cfg.num_proc
-    for label, ds in (("train", train_dataset), ("val", val_dataset)):
+    for label, ds in splits:
         # Explicit `num_shards`: see `stage_dataset_locally`.
         num_shards = max(1, min(8 * (num_proc or 1), len(ds)))
         ds.save_to_disk(str(tmp / label), num_shards=num_shards, num_proc=num_proc)
@@ -935,11 +986,17 @@ def export_prepared_source(
             {
                 "fingerprints": {
                     "train": train_dataset._fingerprint,
-                    "val": val_dataset._fingerprint,
+                    "val": val_dataset._fingerprint
+                    if val_dataset is not None
+                    else None,
                 },
                 "source": source.model_dump(),
                 "source_identity": _source_identity(source),
-                "split_column": source.split_column or source.cluster_column,
+                "split_column": (
+                    (source.split_column or source.cluster_column)
+                    if dataset_cfg.val_holdout_modulus is not None
+                    else None
+                ),
                 "val_holdout_modulus": dataset_cfg.val_holdout_modulus,
                 "score_column": dataset_cfg.score_column,
                 "columns": train_dataset.column_names,
@@ -993,18 +1050,25 @@ def prepare_source(
         column: index_split(train_dataset, "train", column)
         for column in source.train_cluster_columns
     }
-    val_index = index_split(
-        val_dataset, "val", source.val_cluster_column or source.cluster_column
+    val_index = (
+        index_split(
+            val_dataset, "val", source.val_cluster_column or source.cluster_column
+        )
+        if val_dataset is not None
+        else None
     )
 
     if dataset_cfg.export_dir is not None and dataset_cfg.prepare_only:
+        indexes = [*train_indexes.values()]
+        if val_index is not None:
+            indexes.append(val_index)
         export_prepared_source(
             dataset_cfg.export_dir / name,
             source,
             dataset_cfg,
             train_dataset,
             val_dataset,
-            [*train_indexes.values(), val_index],
+            indexes,
         )
 
     # Training reads only `sequence`, but `Dataset.__getitem__` materializes
@@ -1012,7 +1076,8 @@ def prepare_source(
     # column. Projecting here is a zero-copy schema change (no rebuild); the
     # index above already captured the cluster/score/length columns it needs.
     train_dataset = train_dataset.select_columns(["sequence"])
-    val_dataset = val_dataset.select_columns(["sequence"])
+    if val_dataset is not None:
+        val_dataset = val_dataset.select_columns(["sequence"])
 
     if dataset_cfg.local_stage_dir is not None:
         train_dataset = stage_dataset_locally(
@@ -1021,12 +1086,13 @@ def prepare_source(
             dataset_cfg.num_proc,
             require_prepared=require_prepared,
         )
-        val_dataset = stage_dataset_locally(
-            val_dataset,
-            dataset_cfg.local_stage_dir / f"{name}-val",
-            dataset_cfg.num_proc,
-            require_prepared=require_prepared,
-        )
+        if val_dataset is not None:
+            val_dataset = stage_dataset_locally(
+                val_dataset,
+                dataset_cfg.local_stage_dir / f"{name}-val",
+                dataset_cfg.num_proc,
+                require_prepared=require_prepared,
+            )
 
     # Datasets too large to fit entirely into pageable memory should advise the
     # OS to read them randomly to minimize prefetching. This helps reduce memory
@@ -1035,7 +1101,9 @@ def prepare_source(
         if not advise_available():
             logger.warning(f"madvise is unavailable: skipped for '{name}'.")
         else:
-            cache_files = train_dataset.cache_files + val_dataset.cache_files
+            cache_files = list(train_dataset.cache_files)
+            if val_dataset is not None:
+                cache_files.extend(val_dataset.cache_files)
             paths = (Path(f["filename"]) for f in cache_files)
             results = advise_paths(paths, MADV_RANDOM)
             for path, result in results.paths.items():
@@ -1164,12 +1232,16 @@ def build_epoch_plan(
     length_chunks = []
     cumulative_offset = 0
     for prepared in prepared_sources:
-        dataset = prepared.train_dataset if split == "train" else prepared.val_dataset
-        index = (
-            prepared.train_index_for_epoch(epoch)
-            if split == "train"
-            else prepared.val_index
-        )
+        if split == "train":
+            dataset = prepared.train_dataset
+            index = prepared.train_index_for_epoch(epoch)
+        else:
+            if prepared.val_dataset is None or prepared.val_index is None:
+                raise ValueError(
+                    "Validation split is disabled (`dataset.val_holdout_modulus` is None)."
+                )
+            dataset = prepared.val_dataset
+            index = prepared.val_index
         if index.num_clusters > 0:
             source_seed = seed + epoch + _stable_seed_component(prepared.name)
             rng = np.random.default_rng(source_seed)

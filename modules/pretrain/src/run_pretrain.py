@@ -207,21 +207,27 @@ def main() -> None:
     # Built once and reused every epoch — only the per-epoch row *selection*
     # (EpochPlan) changes, not the underlying data these wrap.
     train_concat = ConcatDataset([p.train_dataset for p in prepared_sources])
-    val_concat = ConcatDataset([p.val_dataset for p in prepared_sources])
 
-    # Val set has a fixed seed and doesn't change per epoch, so build it once.
-    val_dataloader = build_split_dataloader(
-        prepared_sources,
-        val_concat,
-        dataset_config=config.dataset,
-        collator=collator,
-        dataloader_config=config.dataloader,
-        split="val",
-        num_processes=accelerator.num_processes,
-        process_index=accelerator.process_index,
-    )
-    val_dataloader = accelerator.prepare(val_dataloader)
-    logger.info("Validation dataloader instantiated.")
+    if config.dataset.val_holdout_modulus is not None:
+        val_concat = ConcatDataset(
+            [p.val_dataset for p in prepared_sources if p.val_dataset is not None]
+        )
+        # Val set has a fixed seed and doesn't change per epoch, so build it once.
+        val_dataloader = build_split_dataloader(
+            prepared_sources,
+            val_concat,
+            dataset_config=config.dataset,
+            collator=collator,
+            dataloader_config=config.dataloader,
+            split="val",
+            num_processes=accelerator.num_processes,
+            process_index=accelerator.process_index,
+        )
+        val_dataloader = accelerator.prepare(val_dataloader)
+        logger.info("Validation dataloader instantiated.")
+    else:
+        val_dataloader = None
+        logger.info("Validation disabled (dataset.val_holdout_modulus is None).")
 
     # Phase 2: rebuild each epoch's mixture (cluster-dedup + per-source subsampling).
     def train_dataloader_provider(epoch: int) -> torch.utils.data.DataLoader:
