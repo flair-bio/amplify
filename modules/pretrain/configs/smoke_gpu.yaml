@@ -17,6 +17,9 @@ model:
   rope_theta: 10000.0
   num_labels: 2
 
+tokenizer:
+  max_length: 512
+
 # The config.yaml recipe scaled down: decay from step 120, 4x batch, averaged exports.
 scheduler:
   num_warmup_steps: 10

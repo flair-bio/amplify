@@ -1,6 +1,6 @@
 # Default pretraining config: the AMPLIFY 350M-class recipe (~384M params
 # with the attention gate and two-layer MLM head). Batch sizes assume 8 GPUs:
-# 62,500 tokens x 4 micro-batches x 8 = 2M tokens per step, 8M in the decay.
+# 62,500 tokens x 16 micro-batches x 8 = 8M tokens per step, 32M in the decay.
 
 model:
   hidden_size: 960
@@ -14,7 +14,7 @@ model:
   pad_token_id: 0
   bos_token_id: 3
   eos_token_id: 4
-  max_position_embeddings: 2048  # allows later context extension without redefining the model
+  max_position_embeddings: 8192
   rope_theta: 10000.0
   num_labels: 2
   norm_type: ZeroCenteredRMSNorm
@@ -58,6 +58,7 @@ tokenizer:
     - "W"
     - "C"
   vocab_size: 32
+  max_length: 8192
   pad_token: "<pad>"
   unk_token: "<unk>"
   mask_token: "<mask>"
@@ -104,7 +105,7 @@ collator:
   mlm_probability: 0.10           # train and validation
   masking_type: fixed
   masking_k: 10
-  max_length: 512
+  max_length: 8192
   packing: true
   pad_to_multiple_of: null
   random_truncate: true
@@ -187,10 +188,10 @@ trainer:
   num_epochs: 1       # ignored while max_steps is set (kept only as a schema default)
   max_steps: 100000
   max_grad_norm: 1.0
-  gradient_accumulation_steps: 4
+  gradient_accumulation_steps: 16
   # [step, accumulation] pairs: 4x batch for the LR decay phase, which starts at
   # num_training_steps - num_decay_steps.
-  gradient_accumulation_schedule: [[90000, 16]]
+  gradient_accumulation_schedule: [[90000, 64]]
   output_dir: "runs/350M"
   resume_from_checkpoint: null
   logging_steps: 100
